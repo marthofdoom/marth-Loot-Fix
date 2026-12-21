@@ -17,8 +17,8 @@ No statement from Bethesda was found, so "why" is inferred. Each cause is marked
 4. **Not every worn item is meant for the player (confirmed).** 569 of 1,017 armour records are flagged non-playable: 297 skins, 155 clothes, 29 suits, 19 helmets, 24 packs, 45 other. Two Crimson Fleet outfits' suits, helmets and packs can resolve to these. Fix: never list skins; map a non-playable item to its playable twin where one exists; otherwise leave it on the body.
 5. **Phantom loot (confirmed).** The faction death lists (`LLD_*`) also roll clothes and legendary gear the enemy was not wearing. Once worn gear is lootable these are duplicates. Fix: remove only the not-worn gear rolls; leave ammo, credits and aid alone. Legendary drops need care, since that list is how players get legendaries.
 
-## Decided (marth, 2026-12-20)
-- **Economy:** shot-up gear is worth less. Damage taken by the wearer lowers the piece's sale value, never whether you can take it.
+## Decided (2026-12-20)
+- **Economy:** item values stay vanilla and weight is the limit. The arithmetic shows a problem once loot is ferried to a ship, so an optional file lowers the sell price of all gear (`PLAN-SELL-PRICE.md`). Damage does not matter.
 - **Undressed bodies:** enemies without a clothes outfit get clothes under the suit. Those clothes are worn gear like any other.
 
 ## Compatibility seen so far

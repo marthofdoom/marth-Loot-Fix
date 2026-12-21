@@ -6,6 +6,15 @@ Every address below is an RVA (image base 0x140000000). "READ" means I read it i
 
 Tools used: a small Python script on top of capstone and the address library.
 
+> **Superseded by `PLAN-V1.md` (2026-12-20).** Section 1 (why vanilla hides worn gear) and 4.3 (version checks) still hold. The following statements here are wrong or dropped; V1 has the right ones:
+> - 1.6 and "No seat needed": `Actor::RemoveItem` does **not** unequip armour on a corpse. A seat on it (S9) is required. See V1 2.2 and 3.4.
+> - S1 note: container menu mode 1 is not known to be pickpocket (a separate `PickpocketMenu` exists). See V1 2.1.
+> - S5a/S5b: the mask is corrected in the value the mask function returns, by a detour on the function, never through the vtable slot and never by zeroing the cache. The frozen mask is also stored in the save. See V1 2.4, 2.5, 3.3.
+> - S7: the roll is also called for worn weapons; the rule must test for ARMO first. See V1 3.5.
+> - S8 is dropped; clothes are queued from S7 and added on the main thread. See V1 3.5.
+> - "local equals 3" in the transfer function is a status value, not a mode. Quick loot has no Take All of its own; the button is StarUI HUD's. See V1 2.8, 3.6.
+> - Section 3b (sale value lowered by damage) is dropped: prices stay vanilla, and v1 has no plugin file.
+
 Sources not used: CommonLibSF, and the mods 16455, 5924, 4600 (not opened). SFSE 0.2.21: only `sfse/PluginAPI.h` is MIT (its LICENSE says the rest is "not under a permissive license"). I read `GameForms.h`, `GameExtraData.h`, `GameReferences.h` and `GameEvents.h` only to name form-type and extra-type numbers and a few field offsets, and each one used below was then confirmed in the exe. Nothing from them may be copied; the plugin writes its own declarations (section 6).
 
 ---
@@ -102,7 +111,7 @@ Group D (death) needs group L. Group T (take all) needs group L.
 - S5b where: unequip core **0x19A20C0 (id 101949), offset 0**. Original bytes `48 89 5C 24 18` (`mov [rsp+18h], rbx`, exactly 5 bytes, position independent). Entry detour with a gateway that runs those 5 bytes and jumps to +5. Arguments seen at the call site 0x19481B6: `rcx = manager, rdx = Actor*, r8 = &{object, instanceData}, r9 = slot`, then five byte-sized stack arguments.
   Hook: `if (actor is dead and not the player) tlsUnfreeze = actor; r = original(...); tlsUnfreeze = null; return r;` (restore on every path).
 - S5a where: **Actor vtable (RVA 0x4CB9248, id 451614), slot 0x134, slot address 0x4CB9BE8**, currently pointing at 0x18E5650 (id 100538). On disk the 8 bytes are `50 56 8E 41 01 00 00 00` (vanilla only; do not require it, see below). Leave the PlayerCharacter vtable (0x4CBC448, id 452447) alone.
-  **This slot is shared with other plugins (READ, corrected after the probe build).** `StarfieldEngineFixes.dll` with `bFixCompanionFacialExpression=1` (on in marth's list) replaces the same slot during its own load. It does so only if the slot still holds the vanilla pointer, and treats anything else as an error; its replacement calls the pointer it found first and returns that result. So stage 2 must:
+  **This slot is shared with other plugins (READ, corrected after the probe build).** `StarfieldEngineFixes.dll` with `bFixCompanionFacialExpression=1` (on in the test list) replaces the same slot during its own load. It does so only if the slot still holds the vanilla pointer, and treats anything else as an error; its replacement calls the pointer it found first and returns that result. So stage 2 must:
   - **chain whatever is in the slot**: save the pointer found there and call that as `original`, never 0x18E5650 directly;
   - **install after the other plugins**: not in `SFSEPlugin_Load`, but once every plugin has loaded (SFSE's data-loaded messages or the first frame after them);
   - **never require the vanilla pointer**: a different value is not a reason to stand down. The byte check in 4.3 does not apply to this seat. Log the owner instead.

@@ -9,3 +9,4 @@ native/build/
 *.zip
 *.7z
 __pycache__/
+/_local/
