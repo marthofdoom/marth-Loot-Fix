@@ -1,0 +1,11 @@
+native/build/
+
+*.dll
+*.exe
+*.pdb
+*.esm
+*.ba2
+*.log
+*.zip
+*.7z
+__pycache__/
