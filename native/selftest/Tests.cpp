@@ -1371,6 +1371,7 @@ namespace swl::selftest
 					return;
 				}
 				c.count = static_cast<std::uint32_t>(StripTapMark());
+				c.removeMark = RemoveTapMark();
 				KillNow(c);
 				c.To(2);
 				return;
@@ -1421,14 +1422,46 @@ namespace swl::selftest
 				}
 				c.Check(("removed." + Hex8(form) + ".no.world.ref").c_str(), called && out == 0, called ? Hex8(out) : "no removal call", "out handle 00000000");
 			}
+			// Run 5: a body killed before its 3D gets its outfit again from the engine, after the mod's job: the outfit
+			// reset 0xB5F8F0 calls 0xB660B0 (0xB5FA6F), which collects the entries marked as outfit items (extra 0x86,
+			// 0xB7B7B0) and removes one copy of each through Actor::RemoveItem (call at 0xB661CA, return 0xB661D0; count
+			// 1, reason 0, no destination: deleted, no world reference), then the outfit is added again (its levelled
+			// lists rolled anew) and equipped (0x18F8170). Run 4 saw the same three removals; there the pack rolled the
+			// same form, in run 5 another (00066824 -> 00066825). Not the mod's: S9 sees them (by=other) and only
+			// unequips what leaves. Exempt only a piece whose loss is covered by such removals of it and whose kind
+			// (worn-visibility bits) is worn again by a form the body did not carry at the kill.
+			constexpr std::uint32_t        kOutfitRemoveReturn = 0xB661D0;
+			const std::vector<RemoveNote> calls = RemoveTapSince(c.removeMark, c.body);
+			std::string                   seen;
+			for (const RemoveNote& n : calls) {
+				seen += " " + Hex8(n.form) + " n=" + Num(n.count) + " reason=" + Num(n.reason) + " to=" + Hex8(n.destination) + " from=" + Hex8(n.caller);
+			}
+			c.Step("S9 removals since the kill: %zu%s%s", calls.size(), seen.c_str(), RemoveTapComplete() ? "" : " (tap full: incomplete)");
 			std::uint32_t changed = 0;
 			std::string   which;
 			for (const Item& it : c.before.items) {
-				if (it.type == kType_Armor && std::find(removed.begin(), removed.end(), it.form) == removed.end() &&
-				    CarriedOf(after, it.form) < CarriedOf(c.before, it.form)) {
-					++changed;
-					which += " " + Hex8(it.form);
+				if (it.type != kType_Armor || std::find(removed.begin(), removed.end(), it.form) != removed.end() ||
+				    CarriedOf(after, it.form) >= CarriedOf(c.before, it.form)) {
+					continue;
 				}
+				const std::uint32_t fell = CarriedOf(c.before, it.form) - CarriedOf(after, it.form);
+				std::uint32_t       byOutfit = 0;
+				for (const RemoveNote& n : calls) {
+					byOutfit += n.form == it.form && n.caller == kOutfitRemoveReturn && n.reason == 0 && n.destination == 0 ? n.count : 0u;
+				}
+				const Item* again = nullptr;
+				for (const Item& a : after.items) {
+					if (!again && a.type == kType_Armor && a.worn && (a.bits & it.bits) != 0 && CarriedOf(c.before, a.form) == 0) {
+						again = &a;
+					}
+				}
+				if (RemoveTapComplete() && byOutfit >= fell && again) {
+					c.Step("engine outfit reset: %s fell by %u (%u removed from %s, reason 0, no destination), the outfit added %s again, worn",
+						Hex8(it.form).c_str(), fell, byOutfit, Hex8(kOutfitRemoveReturn).c_str(), Hex8(again->form).c_str());
+					continue;
+				}
+				++changed;
+				which += " " + Hex8(it.form);
 			}
 			c.Check("nothing.else.removed", changed == 0, Num(changed) + which, "0");
 			std::uint32_t worn = 0;

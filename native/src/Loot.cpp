@@ -10,6 +10,11 @@
 #include <Windows.h>
 
 #include <atomic>
+#ifdef LOOTFIX_DEV_SELFTEST
+#include "SelfTest.h"
+
+#include <intrin.h>
+#endif
 
 namespace swl::loot
 {
@@ -108,6 +113,9 @@ namespace swl::loot
 		if (request && Eligible(actor)) {
 			void* const object = game::Ptr(request, game::kRemove_Object);
 			if (object && game::FormType(object) == game::kType_Armor) {
+#ifdef LOOTFIX_DEV_SELFTEST
+				selftest::NoteRemoveCall(actor, request, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+#endif
 				UnequipIfLeaving(actor, request);
 			}
 		}

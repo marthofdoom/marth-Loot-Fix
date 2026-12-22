@@ -53,6 +53,13 @@ namespace swl::selftest
 	// world reference"). Main thread (the clothes job in S10). Stores only: no log line, no engine call.
 	void NoteStripRemoval(std::uint32_t actorId, std::uint32_t formId, std::uint32_t outHandle);
 
+	// Loot.cpp, S9 (Actor::RemoveItem's entry detour), for every ARMO removal from an eligible body, before S9's own
+	// unequip: the body, the request (object, count, reason, destination) and the caller's return address (the
+	// detour is a jmp, so it is the engine's). Run 5 (T09): the engine's outfit reset removes the outfit pieces of a
+	// body killed before its 3D through 0xB660B0 (return 0xB661D0, reason 0, no destination) and adds the outfit again.
+	// Any thread (S9 runs on loader threads too): a fixed array and atomics only, no log line, no engine call.
+	void NoteRemoveCall(void* actor, void* request, std::uintptr_t returnAddress);
+
 	// Main.cpp's SFSE message listener, for every message, before the mod's own handling: the self-test's save and load
 	// test (T15) counts PostSaveGame and PostLoadGame. Any thread: atomics only, no log line, no engine call.
 	void OnGameMessage(std::uint32_t type);

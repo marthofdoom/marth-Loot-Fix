@@ -3,6 +3,9 @@
 
 #include "Log.h"
 
+#include <Windows.h>
+
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +36,17 @@ namespace swl::selftest
 		};
 		constexpr std::size_t  kStripNotes = 4096;
 		std::vector<StripNote> g_strips;
+
+		// The S9 tap (NoteRemoveCall): any thread. A slot is claimed by the counter, written, then published.
+		struct RemoveSlot
+		{
+			std::atomic<bool> ready{ false };
+			RemoveNote        note;
+		};
+		constexpr std::size_t      kRemoveNotes = 4096;
+		constexpr std::size_t      kRemoveReason = 0x20;  // u32 (Strip.cpp RemoveRequest): 3 and 0x2D drop into the world, 0 deletes
+		RemoveSlot                 g_removes[kRemoveNotes];
+		std::atomic<std::uint64_t> g_removeNext{ 0 };
 
 		void NoteDying(const char* line)
 		{
@@ -97,6 +111,41 @@ namespace swl::selftest
 			}
 		}
 		return false;
+	}
+
+	void NoteRemoveCall(void* actor, void* request, std::uintptr_t returnAddress)
+	{
+		const std::uint64_t i = g_removeNext.fetch_add(1, std::memory_order_relaxed);
+		if (i >= kRemoveNotes) {
+			return;  // RemoveTapComplete is false from now on
+		}
+		static const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+		void* const       destination = game::Ptr(request, game::kRemove_Destination);
+		RemoveNote&       n = g_removes[i].note;
+		n.actor = game::FormId(actor);
+		n.form = game::FormId(game::Ptr(request, game::kRemove_Object));
+		n.count = game::At<std::uint32_t>(request, game::kRemove_Count);
+		n.reason = game::At<std::uint32_t>(request, kRemoveReason);
+		n.destination = destination ? game::FormId(destination) : 0;
+		n.caller = returnAddress > base && returnAddress - base < 0xFFFFFFFFu ? static_cast<std::uint32_t>(returnAddress - base) : 0;
+		g_removes[i].ready.store(true, std::memory_order_release);
+	}
+
+	std::uint64_t RemoveTapMark() { return g_removeNext.load(std::memory_order_acquire); }
+
+	bool RemoveTapComplete() { return g_removeNext.load(std::memory_order_acquire) <= kRemoveNotes; }
+
+	std::vector<RemoveNote> RemoveTapSince(std::uint64_t mark, std::uint32_t actor)
+	{
+		std::vector<RemoveNote> out;
+		const std::uint64_t     end = RemoveTapMark();
+		for (std::uint64_t i = mark; i < end && i < kRemoveNotes; ++i) {
+			// A slot claimed but not yet published is a removal still inside S9 on another thread: not counted.
+			if (g_removes[i].ready.load(std::memory_order_acquire) && g_removes[i].note.actor == actor) {
+				out.push_back(g_removes[i].note);
+			}
+		}
+		return out;
 	}
 
 	std::uint64_t LostLines() { return g_lost; }

@@ -201,6 +201,21 @@ namespace swl::selftest
 	std::uint64_t StripTapMark();
 	bool          StripTapOf(std::uint64_t mark, std::uint32_t actor, std::uint32_t form, std::uint32_t& outHandle);
 
+	// The S9 tap (NoteRemoveCall): one note per ARMO removal from an eligible body, numbered from load (never reset;
+	// past kRemoveNotes a note is not kept and RemoveTapComplete is false from then on).
+	struct RemoveNote
+	{
+		std::uint32_t actor = 0;
+		std::uint32_t form = 0;
+		std::uint32_t count = 0;
+		std::uint32_t reason = 0;
+		std::uint32_t destination = 0;  // form id, 0 = none
+		std::uint32_t caller = 0;       // return address as an image RVA (0: outside the image)
+	};
+	std::uint64_t           RemoveTapMark();
+	bool                    RemoveTapComplete();  // no note was dropped since load
+	std::vector<RemoveNote> RemoveTapSince(std::uint64_t mark, std::uint32_t actor);
+
 	// Lines the run may have missed: the mod's log dropped a line past its size cap (OnLogDropped), or SawLine was
 	// asked about lines already gone from the ring. Only grows. A test that would FAIL while it grew is INVALID.
 	std::uint64_t LostLines();
@@ -256,6 +271,7 @@ namespace swl::selftest
 		bool          wornPrev = false;    // body apparel worn at the last sample
 		std::uint64_t lost = 0;            // LostLines() when the test began
 		std::uint32_t count = 0;
+		std::uint64_t removeMark = 0;      // RemoveTapMark() at the kill (T09)
 		std::uint32_t playerBefore = 0;
 		bool          flag = false;
 		std::string   text;
