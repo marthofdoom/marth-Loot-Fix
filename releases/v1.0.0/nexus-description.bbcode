@@ -1,0 +1,62 @@
+[center][b][size=4]marth Loot Fix 1.0.0 — for Starfield 1.16.244[/size][/b]
+[i]Please report bugs with the log from that session: Documents\My Games\Starfield\SFSE\Logs\marthLootFix.log[/i][/center]
+[line]
+
+An SFSE plugin that lets you loot dead humans the way you could in earlier Bethesda games. Whatever a body was visibly wearing is yours to take: spacesuit, helmet, pack, clothes and hats. The body keeps looking right while you strip it, and the game's habit of dropping a random spare copy of worn armour is gone.
+
+Built on Linux with no Creation Kit and no xEdit. No plugin file, no Papyrus, no save data of its own. Source on [url=https://github.com/marthofdoom/marth-Loot-Fix]GitHub[/url] (MIT).
+
+[size=5][b]Features[/b][/size]
+
+[b]Loot what they wore[/b] — enemies, civilians, guards and named characters. It works in the container menu, in Take All, in quick loot, and when an NPC loots the body.
+
+[b]The body shows what it still wears[/b] — take the suit and the clothes underneath show; take the clothes and the body shows skin. A helmet or pack you leave on stays visible. A body you haven't touched keeps its look, also after a save and load and after leaving and coming back.
+
+[b]No more 10% copies[/b] — the game no longer adds a spare copy of worn armour at death. The worn piece itself is the loot.
+
+[b]Only what you could see[/b] — a suit, helmet or pack the game had hidden when the person died (suits are hidden in breathable interiors, a helmet can be hidden under a hat) is deleted at death, not dropped. If the body also carried a spare of that piece in the same stack, only one copy goes and the spare stays as ordinary loot.
+
+[b]Clothes under the suit[/b] — someone who dies in a visible suit with no clothes gets one set of ordinary clothes under it, matched to the suit: Crimson Fleet, mercenary or work clothes. Configurable in the INI.
+
+[b]Base-game rules kept[/b] — non-playable and quest items, theft and ownership all work as in the base game. Living, unconscious and bleeding-out characters are never touched.
+
+[size=5][b]Requirements[/b][/size]
+[list]
+[*]Starfield [b]1.16.244[/b] exactly. Any other version is refused and nothing is changed.[/*]
+[*]SFSE 0.2.21 or later for that version.[/*]
+[*]Address Library for SFSE Plugins (versionlib-1-16-244-0.bin).[/*]
+[/list]
+
+[size=5][b]Install[/b][/size]
+Install with your mod manager, or copy [i]SFSE/Plugins/marthLootFix.dll[/i] and [i]marthLootFix.ini[/i] into the game's Data folder. No ESM needed. It can be added mid-playthrough.
+
+When it works, the log has a line starting with [b]marth Loot Fix READY[/b]. If it says [b]marth Loot Fix is OFF[/b], the line names the reason and the game runs as if the mod were not installed.
+
+[size=5][b]Settings (marthLootFix.ini)[/b][/size]
+[list]
+[*][b]bEnabled[/b] (1) — 0 turns the mod off.[/*]
+[*][b]bTakeAllTakesWornGear[/b] (1) — 0: the container menu's Take All leaves worn pieces on the body.[/*]
+[*][b]bGiveClothes[/b] (1) — 0: no clothes are added at death.[/*]
+[*][b]sClothes_*[/b] — which clothes each suit family gets (form ids from Starfield.esm).[/*]
+[*][b]sRivalDlls / sRivalPlugins[/b] — mods that do the same job; if one is loaded, this mod turns itself off.[/*]
+[*][b]bLogChecks[/b] (0) — 1 writes a line per body to the log, for testing.[/*]
+[/list]
+
+[size=5][b]Compatibility[/b][/size]
+[list]
+[*][b]Starfield Engine Fixes[/b] — works together.[/*]
+[*][b]Stripping Armor[/b] and [b]Loot Worn Armor[/b] do the same job. If either is installed, this mod turns itself off and says so in its log.[/*]
+[*]Any mod that already changed the same game code: this mod checks every byte it relies on first. If one differs, it changes nothing and names the place in its log.[/*]
+[*]Prices are vanilla.[/*]
+[/list]
+
+[size=5][b]Known limits[/b][/size]
+[list]
+[*]Bodies from before you installed the mod are left as they are.[/*]
+[*]A person who dies before their body is ever drawn keeps hidden gear; in that rare case taking their suit can show skin.[/*]
+[*]StarUI HUD's quick-loot TAKE ALL always takes worn gear; bTakeAllTakesWornGear=0 only affects the container menu.[/*]
+[*]A body brought back with the console's [i]resurrect[/i] and killed again can get a second set of clothes.[/*]
+[/list]
+
+[size=5][b]Uninstall[/b][/size]
+Remove the two files. Bodies and clothes already in your save stay as they are.

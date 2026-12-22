@@ -1,0 +1,7 @@
+marth Loot Fix v1.0.0
+commit:   126fc0a1cbf05087e4fd543940a397a283a559c4
+tag:      v1.0.0 (https://github.com/marthofdoom/marth-Loot-Fix/releases/tag/v1.0.0)
+zip:      24cd9019907c98fe7a4cea9da777ded67a0d323b75ff3f3390c7e1f5a1bfbfcd
+dll:      264e198d9fbb93325a40ca5305e61848dfd3ecf4ce40fd7b08ff2c7aa8781eb7
+game:     Starfield 1.16.244, SFSE 0.2.21, Address Library versionlib-1-16-244-0.bin
+nexus:    banner assets/nexus-banner.png (1300x372), logo assets/logo-16x9.png (1920x1080), description nexus-description.bbcode
