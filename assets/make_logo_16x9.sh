@@ -12,17 +12,9 @@ magick -size ${W}x${H} gradient:'#16181d-#08090b' \
   \( -size ${W}x${H} radial-gradient:'#10262e-#000000' -evaluate multiply 0.9 \) \
   -compose screen -composite base.png
 
-magick base.png \
-  \( -clone 0 -fill none -stroke '#5fd3ff' -strokewidth 18 \
-     -draw "circle $CX,$CY $CX,$((CY-R))" -blur 0x15 \) -compose screen -composite \
-  -stroke none -fill 'rgba(40,52,64,0.85)' -draw "circle $CX,$CY $CX,$((CY-R))" \
-  -fill 'rgba(95,211,255,0.30)' -draw "ellipse $((CX+14)),$((CY-10)) 142,94 0,360" \
-  -fill none -stroke '#8fe4ff' -strokewidth 3.4 -draw "ellipse $((CX+14)),$((CY-10)) 142,94 0,360" \
-  -stroke '#e8c87e' -strokewidth 4 -draw "circle $CX,$CY $CX,$((CY-R))" \
-  -stroke '#c9a45c' -strokewidth 4.5 -draw "ellipse $CX,$((CY+R-10)) 128,24 0,180" \
-  -stroke none -fill '#f4dfa8' -draw "circle $((CX-R+32)),$((CY-36)) $((CX-R+32)),$((CY-24))" \
-  -fill 'rgba(230,250,255,0.85)' -draw "translate $((CX+72)),$((CY-62)) rotate 35 rectangle -7,-32 7,32" \
-  helmet.png
+# 2) The figure: a spacesuit bust drawn by make_suit.sh, scaled and placed.
+./make_suit.sh >/dev/null
+magick base.png \( suit.png -resize 560x560 \) -gravity north -geometry +0+40 -compose over -composite helmet.png
 
 magick helmet.png -gravity north \
   -font "$P052" \
@@ -32,5 +24,5 @@ magick helmet.png -gravity north \
   -font "$P052I" -fill '#8d939e' -pointsize 30 -kerning 1 \
   -annotate +0+928 "loot what the dead were wearing  —  suits, helmets, packs and clothes" \
   logo-16x9.png
-rm -f base.png helmet.png
+rm -f base.png helmet.png suit.png
 echo "wrote logo-16x9.png (${W}x${H})"
