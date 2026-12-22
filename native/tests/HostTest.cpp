@@ -588,8 +588,8 @@ static void TestLootSearch()
 	{
 		std::uint32_t index = 99;
 		Inv took({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });  // spare, then the unequipped piece
-		Check(FindStripEntry(took.list, suit, nullptr, 1, index) == StripEntry::Found && index == 0,
-			"strip entry: unequip took, equal spare earlier: an unworn equal entry (the removal takes an item the engine calls the same)");
+		Check(FindStripEntry(took.list, suit, nullptr, 1, index) == StripEntry::NoEntry,
+			"strip entry: unequip took, two unworn entries of the pair, no mark: nothing (fix round 6: the piece's own entry is not known)");
 		Inv stuck({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });  // spare, then the piece still worn
 		Check(FindStripEntry(stuck.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
 			"strip entry: unequip did not take and an equal spare is earlier: refused (the removal would delete the spare)");
@@ -635,8 +635,8 @@ static void TestLootSearch()
 			unequip(later, 1);
 			Check(FindStripEntry(later.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 1,
 				"strip entry: spare earlier with other extras, piece later: the piece's own entry, not the spare");
-			Check(FindStripEntry(later.list, suit, nullptr, 1, index) == StripEntry::Found && index == 0,
-				"strip entry: without a mark the first unworn entry of the pair (the old rule)");
+			Check(FindStripEntry(later.list, suit, nullptr, 1, index) == StripEntry::NoEntry,
+				"strip entry: without a mark, two entries of the pair: nothing, never the first one (fix round 6)");
 		}
 		{
 			Inv      equal({ { suit, nullptr, { 1 }, 1, false }, { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
@@ -652,7 +652,7 @@ static void TestLootSearch()
 			MarkWorn(before.list, suit, nullptr, mark);
 			Inv merged2({ { suit, nullptr, { 2 }, 1, false } });  // the piece's entry merged into the equal spare's
 			Check(FindStripEntry(merged2.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 0,
-				"strip entry: piece merged away (new array, stacks not found): the old rule, the merged entry");
+				"strip entry: piece merged away (new array, stacks not found), the pair's single entry: that entry");
 			Inv moved({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });  // array moved, piece now 2nd
 			game::Put<void*>(moved.Entry(1), game::kEntry_Stacks, const_cast<void*>(mark.stacks));
 			Check(FindStripEntry(moved.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 1,
@@ -664,6 +664,30 @@ static void TestLootSearch()
 			stale.index = 0;
 			Check(FindStripEntry(shifted.list, suit, nullptr, 1, index, &stale) == StripEntry::NoEntry,
 				"strip entry: the marked index now holds another object, no entry of the pair: nothing");
+			// Fix round 6: the marked index holds another object and the pair has entries elsewhere. The mark is lost.
+			Inv shifted1({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });
+			stale.items = shifted1.entries.data();
+			stale.listCount = 2;
+			index = 99;
+			Check(FindStripEntry(shifted1.list, suit, nullptr, 1, index, &stale) == StripEntry::Found && index == 1,
+				"strip entry: marked index now another object, the pair's single entry elsewhere: that entry (fallback)");
+			Inv shifted2({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });
+			stale.items = shifted2.entries.data();
+			stale.listCount = 3;
+			Check(FindStripEntry(shifted2.list, suit, nullptr, 1, index, &stale) == StripEntry::NoEntry,
+				"strip entry: marked index now another object, two entries of the pair elsewhere: nothing, never the first");
+		}
+		{
+			// Fix round 6, finding 1: [spareA (other extras), spareB (equal to the piece), piece]. The piece merges into
+			// spareB after the unequip, so its entry is not found again; naming the first unworn entry would delete spareA.
+			Inv      three({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
+			WornMark mark;
+			Check(MarkWorn(three.list, suit, nullptr, mark) && mark.index == 2, "strip mark: three entries, the worn one last");
+			Inv mergedThree({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, false } });  // the piece merged into spareB
+			Check(FindStripEntry(mergedThree.list, suit, nullptr, 1, index, &mark) == StripEntry::NoEntry,
+				"strip entry: piece merged into an equal spare beside a spare with other extras: nothing (spareA never deleted)");
+			Check(FindStripEntry(mergedThree.list, suit, nullptr, 1, index) == StripEntry::NoEntry,
+				"strip entry: the same with no mark: nothing");
 		}
 		{
 			Inv      stuckMark({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });

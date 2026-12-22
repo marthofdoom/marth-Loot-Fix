@@ -127,6 +127,7 @@ namespace swl::clothes
 			std::uint32_t deadSteps = 0;  // steps in a row, with no mask known, that found the body past dying (life 2, 5)
 			std::uint32_t stripTry = 0;   // job.tries when the strip decision was made (the equip retry counts from it)
 			bool          seenDead = false;  // a step has found the body past dying (the life-1 duration is logged once)
+			bool          sawDying = false;  // a step has read life state 1 (fix round 6: the "job ended while dying" line needs it)
 			bool          stripped = false;  // the strip decision is made (it ran, or there was nothing to strip)
 			bool          added = false;
 		};
@@ -290,6 +291,7 @@ namespace swl::clothes
 			}
 
 			const bool dying = LifeState(At<std::uint32_t>(actor, kActor_State)) == 1;
+			job.sawDying |= dying;
 			if (!dying && !job.seenDead) {
 				job.seenDead = true;
 				if (g_settings.logChecks) {
@@ -402,8 +404,9 @@ namespace swl::clothes
 			Job& job = g_jobs[i];
 			if (!Step(job)) {
 				g_jobs[kept++] = job;
-			} else if (!job.seenDead && g_settings.logChecks) {
+			} else if (job.sawDying && !job.seenDead && g_settings.logChecks) {
 				// For the self-test (fix round 5): the dying tail outlasted the job, so the line above was never written.
+				// Only for a job that read life state 1 (fix round 6): one ended before reading it says nothing.
 				log::Line("dying %08X life1>=%u (job ended while dying)", job.id, job.tries);
 			}
 		}

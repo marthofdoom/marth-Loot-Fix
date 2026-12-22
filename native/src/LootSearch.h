@@ -20,11 +20,12 @@ namespace swl
 	// is only made when that cannot take a never-worn spare in place of the worn piece (fix rounds 3 and 4):
 	//   StillWorn: an entry of {object, instance} is still worn (the unequip did not take) and either the list holds
 	//              another entry of the same object or that worn entry holds more than `count`: refused.
-	//   Found:     an entry of {object, instance} holding at least `count` (an unworn one preferred; after the unequip
-	//              the piece may sit in an unworn entry with equal copies, and one copy of it is taken). If one is still
-	//              worn it is the only entry of the object and holds exactly `count`; the removal's own step takes it
-	//              off (0xB67191).
-	//   NoEntry:   none such (or count 0).
+	//   Found:     the piece's own entry, told apart by the mark (below), unworn and holding at least `count` (after
+	//              the unequip the piece may sit in an unworn entry with equal copies, and one copy of it is taken). Without
+	//              the mark: only the pair's single entry, holding at least `count`; if it is still worn it is the only
+	//              entry of the object and holds exactly `count`, and the removal's own step takes it off (0xB67191).
+	//   NoEntry:   none such, two or more entries of the pair with no mark to tell the piece's own (fix round 6), or
+	//              count 0. The strip logs it FAILED and deletes nothing.
 	// Reads only; the caller holds the inventory lock.
 	enum class StripEntry : std::uint8_t
 	{
@@ -53,8 +54,10 @@ namespace swl
 	// With a set mark, Found names the marked entry when it can still be told apart and is an unworn entry of the pair
 	// holding at least `count`: at the marked index with the list's array and count unchanged, else the entry of the
 	// pair holding the same stacks array. Found again but unworn and holding less than `count`: NoEntry (never a spare
-	// in its place). Otherwise (it merged away, which leaves only entries the engine counts equal; moved with a new
-	// stacks array; or still worn) the rule above decides. StillWorn is decided first either way.
+	// in its place). Otherwise (no mark; it merged away; moved with a new stacks array; or still worn) Found only when
+	// the pair has a single entry holding at least `count`, else NoEntry (fix round 6: a merge does not leave only
+	// entries the engine counts equal; an earlier spare with other extras stays beside them). StillWorn is decided
+	// first either way.
 	StripEntry FindStripEntry(const void* list, const void* object, const void* instance, std::uint32_t count, std::uint32_t& index,
 		const WornMark* mark = nullptr);
 

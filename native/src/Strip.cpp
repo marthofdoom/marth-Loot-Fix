@@ -104,9 +104,9 @@ namespace swl::strip
 		// the engine's own per-entry step unequips at 0xB67191 and goes on with the same entry pointer (0xB6720C,
 		// 0xB6721E). The entry named is the one MarkNow found worn (fix round 5): the removal takes the first entry the
 		// engine counts equal to the named one, so naming an earlier never-worn spare that differs from the piece would
-		// delete the spare and leave the piece. Only when that entry cannot be found again (merged away, or moved with a
-		// new stacks array) or is still worn does FindStripEntry fall back to the first entry of the pair holding the
-		// count, unworn preferred.
+		// delete the spare and leave the piece. With no mark (nothing of the pair worn at MarkNow), or when the marked
+		// entry cannot be found again (merged away, or moved with a new stacks array) or is still worn, FindStripEntry
+		// names an entry only when it is the pair's single entry; two or more: NoEntry, nothing deleted (fix round 6).
 		//
 		// Why a handle (READ): without one, TESObjectREFR::RemoveItem matches entries by {object, instance} when the
 		// request names an instance (0xB7C5E4 -> 0xB89FD0) and by object alone when it does not (0xB7C642 -> 0xB8A8C0,
@@ -119,12 +119,12 @@ namespace swl::strip
 		// then whatever entry the removal takes is one the engine treats as the same item, and the piece is no longer
 		// worn. A worn entry holding more than one copy, still worn, is refused: the removal's own step would unequip
 		// and the request names one copy of a stack the engine treats as one worn item (0xB67191).
-		StripEntry MakeHandle(void* actor, const Piece& p, const WornMark& mark, std::uint32_t& handle)
+		StripEntry MakeHandle(void* actor, const Piece& p, const WornMark* mark, std::uint32_t& handle)
 		{
 			engine::InventoryLock lock(actor);
 			void* const         list = game::Ptr(actor, game::kRefr_Inventory);
 			std::uint32_t       index = 0;
-			const StripEntry    found = FindStripEntry(list, p.object, p.instance, p.count, index, &mark);
+			const StripEntry    found = FindStripEntry(list, p.object, p.instance, p.count, index, mark);
 			if (found != StripEntry::Found) {
 				return found;
 			}
@@ -148,9 +148,16 @@ namespace swl::strip
 			// Off first, as TESObjectREFR::RemoveItem would do itself for a whole worn stack (0xB67191), so the body's
 			// 3D and mask follow the engine's own unequip path.
 			const WornMark mark = MarkNow(actor, p);
+			if (!mark.set && g_settings.logChecks) {
+				// Fix round 6 (review finding 1): FindHidden saw it worn, MarkNow did not (an earlier piece's unequip or
+				// removal, or another writer). No entry is known to be the piece's own: only the pair's single entry
+				// may be named below; with two or more, NoEntry and nothing is deleted.
+				log::Line("strip %08X item=%08X bit=%u no mark: not worn before the unequip, single entry only", game::FormId(actor),
+					game::FormId(p.object), p.bits);
+			}
 			engine::g.unequip(*engine::g.equipManager, actor, &pair, nullptr, false, false, true, false, nullptr);
 			std::uint32_t    handle = game::kNoHandle;
-			const StripEntry made = MakeHandle(actor, p, mark, handle);
+			const StripEntry made = MakeHandle(actor, p, mark.set ? &mark : nullptr, handle);
 			bool             gone = false;
 			if (made == StripEntry::Found) {
 				bool                wornBefore = false;

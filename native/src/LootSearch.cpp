@@ -93,7 +93,7 @@ namespace swl
 		const std::uint32_t n = list ? At<std::uint32_t>(list, kList_Count) : 0;
 		const auto*         items = list ? static_cast<const std::uint8_t*>(Ptr(list, kList_Items)) : nullptr;
 		bool                found = false, chosenWorn = false, pairWorn = false, wornHoldsMore = false;
-		std::uint32_t       sameObject = 0;
+		std::uint32_t       sameObject = 0, ofPair = 0;
 		if (count == 0) {
 			return StripEntry::NoEntry;
 		}
@@ -108,6 +108,7 @@ namespace swl
 			}
 			const bool          worn = IsWorn(entry);
 			const std::uint32_t total = StackTotal(entry);
+			++ofPair;
 			pairWorn |= worn;
 			wornHoldsMore |= worn && total > count;
 			if (total >= count && (!found || (chosenWorn && !worn))) {
@@ -132,7 +133,11 @@ namespace swl
 				}
 			}
 		}
-		return found ? StripEntry::Found : StripEntry::NoEntry;
+		// Fallback (no mark, or the marked entry not found again): only an entry that cannot be a spare in the piece's
+		// place, i.e. the pair's only entry (fix round 6, review finding 1). With two or more entries of the pair the one
+		// holding the piece cannot be told apart: [spare with other extras, spare equal to the piece, piece] can merge the
+		// piece into the second, and naming the first would delete a never-worn spare. Delete nothing then.
+		return found && ofPair == 1 ? StripEntry::Found : StripEntry::NoEntry;
 	}
 
 	std::uint32_t CarriedOf(const void* list, const void* object, const void* instance, bool& pairWorn)
