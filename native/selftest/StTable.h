@@ -30,6 +30,8 @@ namespace swl::selftest
 		kSt_ConsoleQueued,       // u64: console line queue, lines published (0x591DC20; low 63 bits)
 		kSt_ConsoleDone,         // u64: console line queue, lines run to the end (0x591DC40; low 63 bits)
 		kSt_TimeScaleGround,     // float: the value of the game setting fCalendarTimeScaleGround (setting at 0x5EA64D8 + 8)
+		kSt_MyGamesFolder,       // char[0x104]: the game's "My Games" folder, the start of its save folder (0x183A77C)
+		kSt_LocalSavePath,       // char*: the value of the INI setting sLocalSavePath:General (setting at 0x5904160 + 8)
 		kStCount
 	};
 
@@ -52,6 +54,8 @@ namespace swl::selftest
 		kStRange_DisableTest,         // Disable: a reference with form flag 0x800 (+0x20) is already disabled
 		kStRange_GlobalValue,         // GetGlobalValue: a form of type 0x0A (TESGlobal) holds its float at +0x48
 		kStRange_CalendarTimeScale,   // the calendar writes TimeScale (GLOB 0x3A) +0x48 from fCalendarTimeScaleGround or Space
+		kStRange_SaveFolder,          // the save folder is the My Games folder + sLocalSavePath (0x183A740)
+		kStRange_LoadUsesSaveFolder,  // the console `load` builds its file name in that folder (0xC8A664)
 		kStRangeCount
 	};
 

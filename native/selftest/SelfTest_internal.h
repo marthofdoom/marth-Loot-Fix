@@ -61,6 +61,9 @@ namespace swl::selftest
 	bool          ReadTimescale(float& value);
 	// The game setting the engine writes into TimeScale on the ground (StTable.h kTimeScaleEsm): fCalendarTimeScaleGround.
 	float         TimescaleGround();
+	// The folder the game saves to, as 0x183A740 builds it: the My Games folder + sLocalSavePath (UTF-8; MO2's
+	// profile-local saves make that "__MO_Saves\"). Empty when either is not there.
+	std::string SaveFolder();
 
 	std::uint32_t LifeOf(const void* actor);
 	std::uint32_t CacheOf(void* actor);   // the cached mask, 0 without a process
@@ -328,8 +331,9 @@ namespace swl::selftest
 	};
 	GameMessages Messages();
 
-	// T15's save, `save lootfix_selftest` (never kept, review "never keep that save"): its files under
-	// Documents\My Games\Starfield\Saves are deleted after the load and again at Finish (a guard). Logs what it did.
+	// T15's save, `save lootfix_selftest` (never kept, review "never keep that save"): its files (exactly
+	// lootfix_selftest.sfs, .sfs.bak and .sfse) are deleted after the load and again at Finish (a guard), in the folder
+	// the game saves to (SaveFolder) and in Documents\My Games\Starfield\Saves. Logs what it did; a WARN when none.
 	inline constexpr char kRunSave[] = "lootfix_selftest";
 	void DeleteRunSave(const char* when);
 	bool RunSaveMade();  // T15 issued the save line

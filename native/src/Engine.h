@@ -80,6 +80,8 @@ namespace swl::engine
 		// runs the main loop, and the counter the main-loop pass increments once per finished pass.
 		const std::uint32_t* mainThreadId = nullptr;
 		const std::uint32_t* frameCounter = nullptr;
+		// The save/load manager (LoadWatch.h): read by S10 only, on the main thread.
+		void* const* saveLoadManager = nullptr;
 	};
 
 	extern Functions g;

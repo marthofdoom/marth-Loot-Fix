@@ -20,6 +20,8 @@ namespace swl::selftest
 		{ "console line queue: published", Kind::CheckData, 830413, 0x591DC20, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "console line queue: run", Kind::CheckData, 830416, 0x591DC40, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "fCalendarTimeScaleGround value", Kind::CheckData, 893878, 0x5EA64E0, 0x0, { 0 }, 0, 0, 0x0 },
+		{ "My Games folder", Kind::CheckData, 937452, 0x5FD4260, 0x0, { 0 }, 0, 0, 0x0 },
+		{ "sLocalSavePath value", Kind::CheckData, 820576, 0x5904168, 0x0, { 0 }, 0, 0, 0x0 },
 	};
 
 	namespace
@@ -118,6 +120,18 @@ namespace swl::selftest
 			0xC0, 0x74, 0x0D, 0xC5, 0xFA, 0x10, 0x05, 0x11, 0x72, 0x6C, 0x04, 0xC5, 0xFA, 0x11, 0x40, 0x48 };
 	}
 
+	namespace
+	{
+		// 0x183A77C-0x183A79E (in 0x183A740, the save folder; MO2's profile-local saves set sLocalSavePath=__MO_Saves\):
+		// lea r8, [0x5FD4260]; call [strcpy_s]; mov r8, [0x5904168]; mov edx, 0x104; mov rcx, rbx; call [strcat_s].
+		// The other branch (0x183A766, a platform test) uses "Saves/" instead.
+		constexpr std::uint8_t kSaveFolder[] = { 0x4C, 0x8D, 0x05, 0xDD, 0x9A, 0x79, 0x04, 0xFF, 0x15, 0x07, 0x62, 0x20, 0x02, 0x4C, 0x8B, 0x05,
+			0xD8, 0x99, 0x0C, 0x04, 0xBA, 0x04, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xCB, 0xFF, 0x15, 0x4A, 0x62, 0x20, 0x02 };
+
+		// 0xC8A664 (the console load's lambda 0xC8A5D0): call 0x183A740, then the name with ".sfs" appended.
+		constexpr std::uint8_t kLoadUsesSaveFolder[] = { 0xE8, 0xD7, 0x00, 0xBB, 0x00 };
+	}
+
 	const Range kStRanges[kStRangeCount] = {
 		{ "Debug.ExecuteConsole tail jump into the console line executor", 117306, 0x20034E0, 0x1E, sizeof(kExecuteConsoleTail), kExecuteConsoleTail },
 		{ "PickLastRef reads the last-created list", 66838, 0xC67530, 0xF, sizeof(kPickLastRef), kPickLastRef },
@@ -137,5 +151,7 @@ namespace swl::selftest
 		{ "GetGlobalValue: a TESGlobal (type 0x0A) holds its float at +0x48", 66066, 0xC32510, 0x70, sizeof(kGlobalValue), kGlobalValue },
 		{ "the calendar writes TimeScale (GLOB 0x3A) from fCalendarTimeScaleGround or Space", 97898, 0x17DF210, 0xAF, sizeof(kCalendarTimeScale),
 			kCalendarTimeScale },
+		{ "the save folder: My Games folder + sLocalSavePath", 98614, 0x183A740, 0x3C, sizeof(kSaveFolder), kSaveFolder },
+		{ "the console load names its file in the save folder", 67179, 0xC8A5D0, 0x94, sizeof(kLoadUsesSaveFolder), kLoadUsesSaveFolder },
 	};
 }

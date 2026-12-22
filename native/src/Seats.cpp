@@ -49,6 +49,7 @@ namespace swl
 		{ "keyword slot: ShowWornItemsKeyword", Kind::CheckData, 910131, 0x5EFCB78, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "engine main thread id", Kind::CheckData, 883601, 0x5E71700, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "engine frame counter", Kind::CheckData, 810311, 0x58D5870, 0x0, { 0 }, 0, 0, 0x0 },
+		{ "save/load manager pointer", Kind::CheckData, 883588, 0x5E6D6E8, 0x0, { 0 }, 0, 0, 0x0 },
 	};
 
 	namespace
@@ -96,6 +97,21 @@ namespace swl
 
 		// 0x1888ACC-0x1888AD2 (the main-loop pass 0x1888410, after its first job phase): inc dword [0x58D5870].
 		constexpr std::uint8_t kFrameCount[] = { 0xFF, 0x05, 0x9E, 0xCD, 0x04, 0x04 };
+
+		// Load detection (LoadWatch.h). 0x18501C4: mov r14, [0x5E6D6E8].
+		constexpr std::uint8_t kSaveLoadManagerLoad[] = { 0x4C, 0x8B, 0x35, 0x1D, 0xD5, 0x61, 0x04 };
+		// 0x1850222: mov eax, [r14 + 0x50]; test eax, 0x40D4.
+		constexpr std::uint8_t kLoadRequestTest[] = { 0x41, 0x8B, 0x46, 0x50, 0xA9, 0xD4, 0x40, 0x00, 0x00 };
+		// 0x1851F47: or dword [rdi + 0x50], 0x4000 (rdi = [0x5E6D6E8], 0x1851E2A).
+		constexpr std::uint8_t kConsoleLoadRequest[] = { 0x81, 0x4F, 0x50, 0x00, 0x40, 0x00, 0x00 };
+		// 0x184150D: mov [rbx + 0x950], rax (the QueryPerformanceCounter time in ns, 0x18414CA to 0x1841503).
+		constexpr std::uint8_t kLoadStartStamp[] = { 0x48, 0x89, 0x83, 0x50, 0x09, 0x00, 0x00 };
+		// 0x183C5FD: mov [rdi + 0x950], rax (the same time, 0x183C5C4 to 0x183C5FA).
+		constexpr std::uint8_t kSaveStartStamp[] = { 0x48, 0x89, 0x87, 0x50, 0x09, 0x00, 0x00 };
+		// 0x18889CB: call 0x18844B0.
+		constexpr std::uint8_t kPassRunsRequests[] = { 0xE8, 0xE0, 0xBA, 0xFF, 0xFF };
+		// 0x18846B5: call 0x18501B0.
+		constexpr std::uint8_t kRequestsRun[] = { 0xE8, 0xF6, 0xBA, 0xFC, 0xFF };
 	}
 
 	const Range kRanges[kRangeCount] = {
@@ -104,5 +120,12 @@ namespace swl
 		{ "IsItemShownInUI worn-armour clause", 96189, 0x17321A0, 0x65, sizeof(kShownInUI), kShownInUI },
 		{ "startup stores the engine main thread id", 99482, 0x1898870, 0x25, sizeof(kMainThreadStore), kMainThreadStore },
 		{ "main loop counts frames", 99406, 0x1888410, 0x6BC, sizeof(kFrameCount), kFrameCount },
+		{ "save/load requests are handled on the manager", 98691, 0x18501B0, 0x14, sizeof(kSaveLoadManagerLoad), kSaveLoadManagerLoad },
+		{ "save/load requests: the load group 0x40D4", 98691, 0x18501B0, 0x72, sizeof(kLoadRequestTest), kLoadRequestTest },
+		{ "console load requests with bit 0x4000", 98699, 0x1851E00, 0x147, sizeof(kConsoleLoadRequest), kConsoleLoadRequest },
+		{ "a load stores its start time", 98640, 0x1841460, 0xAD, sizeof(kLoadStartStamp), kLoadStartStamp },
+		{ "a save stores its start time", 98622, 0x183C590, 0x6D, sizeof(kSaveStartStamp), kSaveStartStamp },
+		{ "main loop runs the save/load requests after S10", 99406, 0x1888410, 0x5BB, sizeof(kPassRunsRequests), kPassRunsRequests },
+		{ "the save/load request handler call", 99392, 0x18844B0, 0x205, sizeof(kRequestsRun), kRequestsRun },
 	};
 }

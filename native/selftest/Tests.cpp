@@ -2236,6 +2236,7 @@ namespace swl::selftest
 			std::uint32_t     noCell = 0;
 			std::string       signals;
 			std::uint64_t     loadMs = 0;
+			std::uint64_t     loadMark = 0;  // the line mark at the load command (fix round "run 6: load detection")
 		};
 		SaveLoad g_sl;
 
@@ -2294,6 +2295,7 @@ namespace swl::selftest
 					g_sl.msg = Messages();
 					g_sl.since = Clock::now();
 					c.mark = LineMark();
+					g_sl.loadMark = c.mark;
 					Kill(c.body);
 					Console("load %s", kRunSave);
 					c.To(3);
@@ -2360,6 +2362,13 @@ namespace swl::selftest
 					line.clear();
 					const bool added = SawLine(c.mark, "clothes " + id + " added=", nullptr, &line);
 					c.Check("marker.no.clothes.added", !added, added ? line : "none", "no clothes added line after the load");
+					// Fix round "run 6: load detection": the pending state was cleared for this load (the frame seat's watch of
+					// the save/load manager, or SFSE's PreLoadGame if it ever sends one).
+					std::string cleared;
+					for (const std::string& l : LinesSince(g_sl.loadMark, "load: cleared ")) {
+						cleared += (cleared.empty() ? "" : " | ") + l;
+					}
+					c.Check("load.cleared", !cleared.empty(), cleared.empty() ? "none" : cleared, "a load: cleared line after the load command");
 					CheckBodies(c, g_sl.bodies, true, c.mark, "body.");
 					c.EndByChecks(Num(g_sl.bodies.size()) + " bodies, load" + g_sl.signals);
 					return;

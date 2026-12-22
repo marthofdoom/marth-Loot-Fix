@@ -40,6 +40,8 @@ namespace swl::selftest
 			const volatile std::uint64_t* consoleQueued = nullptr;  // 0x591DC20: lines published by the executor
 			const volatile std::uint64_t* consoleDone = nullptr;    // 0x591DC40: lines the drain ran to the end
 			const float*          timeScaleGround = nullptr;  // fCalendarTimeScaleGround's value (0x5EA64E0)
+			const char*           myGames = nullptr;          // char[0x104] (0x5FD4260)
+			const char* const*    localSavePath = nullptr;    // sLocalSavePath's value (0x5904168)
 		};
 		Calls g_calls;
 
@@ -119,6 +121,8 @@ namespace swl::selftest
 		g_calls.consoleQueued = reinterpret_cast<const volatile std::uint64_t*>(at(kSt_ConsoleQueued));
 		g_calls.consoleDone = reinterpret_cast<const volatile std::uint64_t*>(at(kSt_ConsoleDone));
 		g_calls.timeScaleGround = reinterpret_cast<const float*>(at(kSt_TimeScaleGround));
+		g_calls.myGames = reinterpret_cast<const char*>(at(kSt_MyGamesFolder));
+		g_calls.localSavePath = reinterpret_cast<const char* const*>(at(kSt_LocalSavePath));
 	}
 
 	void Console(const char* format, ...)
@@ -203,6 +207,18 @@ namespace swl::selftest
 	}
 
 	float TimescaleGround() { return *g_calls.timeScaleGround; }
+
+	std::string SaveFolder()
+	{
+		if (!g_calls.myGames || !g_calls.localSavePath || !*g_calls.localSavePath) {
+			return {};
+		}
+		const std::size_t length = strnlen(g_calls.myGames, 0x104);
+		if (length == 0 || length == 0x104) {
+			return {};
+		}
+		return std::string(g_calls.myGames, length) + std::string(*g_calls.localSavePath, strnlen(*g_calls.localSavePath, 0x104));
+	}
 
 	bool Disabled(const void* ref) { return (game::At<std::uint32_t>(ref, kForm_Flags) & kFormFlag_Disabled) != 0; }
 	void*         Player() { return g_refs.player ? *g_refs.player : nullptr; }

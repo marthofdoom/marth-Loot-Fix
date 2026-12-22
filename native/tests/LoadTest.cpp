@@ -30,6 +30,7 @@ namespace
 	constexpr std::uint32_t kRunQueue = 0x28D7FD0;      // the command-queue run it calls
 	constexpr std::uint32_t kMainThreadId = 0x5E71700;  // u32
 	constexpr std::uint32_t kFrameCounter = 0x58D5870;  // u32
+	constexpr std::uint32_t kSaveLoadManager = 0x5E6D6E8;  // void*: the save/load manager (LoadWatch.h)
 	int                     g_failures = 0;
 
 	void Check(bool ok, const char* what)
@@ -407,7 +408,7 @@ int wmain(int argc, wchar_t** argv)
 	g_listener = nullptr;
 	image[0x18DA76D + 1] ^= 1;
 	ResetWriteWatch(image, pristine.size());
-	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  S7") && Logged("checks: 40 seats and 5 ranges, 1 refused") && Logged("is OFF"),
+	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  S7") && Logged("checks: 41 seats and 12 ranges, 1 refused") && Logged("is OFF"),
 		"one changed byte in one seat refuses everything at load");
 	image[0x18DA76D + 1] ^= 1;
 	image[0x18E5690] ^= 1;
@@ -465,7 +466,7 @@ int wmain(int argc, wchar_t** argv)
 	Stub(image, false);
 	DeleteFileW(ini.c_str());
 	const bool dev = Logged("DEV BUILD");
-	Check(Logged("marth Loot Fix READY: all 7 seats installed, 5 engine ranges vanilla, clothes on, take all takes worn gear"), "installed at data load: READY line (7 seats, 5 ranges)");
+	Check(Logged("marth Loot Fix READY: all 7 seats installed, 12 engine ranges vanilla, clothes on, take all takes worn gear"), "installed at data load: READY line (7 seats, 12 ranges)");
 	Check(Logged("installed S10 main-loop pass: command-queue run call at 0x1888504"), "S10 installed at 0x1888504");
 	Check(g_perkAsked == 0xFE003800 && Logged("sell price: marthLootFix-SellPrice.esm is loaded, perk FE003800 will be given to the player"),
 		"sell-price perk found in a light plugin: FE + small index 003 + 800");
@@ -532,6 +533,33 @@ int wmain(int argc, wchar_t** argv)
 			"load: cleared 0 clothes jobs, 0 notes, 0 repair requests (at the frame seat: PreLoadGame came on thread %lu, main thread %lu, another thread)",
 			GetCurrentThreadId(), GetCurrentThreadId() + 1);
 		Check(ok && Logged(deferred) && Count(ReadLog(), "load: cleared") == 2, "PreLoadGame on another thread: cleared at the next frame seat, once");
+		// Fix round "run 6: load detection": the seat's own watch of the save/load manager (SFSE 0.2.21 sends no
+		// PreLoadGame). Until now [0x5E6D6E8] was 0: the watch did nothing.
+		{
+			alignas(16) static std::uint8_t manager[0x980]{};
+			Put(image, kSaveLoadManager, static_cast<void*>(manager));
+			*frame = 11;
+			ok = CallFrameSeat(image, queue);  // first seat with a manager: nothing requested
+			Put(manager, 0x50, 0x4000u);       // the console `load`
+			*frame = 12;
+			ok &= CallFrameSeat(image, queue);
+			*frame = 13;
+			ok &= CallFrameSeat(image, queue);  // still waiting: no second line
+			Check(ok && Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes, 0 repair requests (a load was requested: requests 4000)") == 1 &&
+			          Count(ReadLog(), "load: cleared") == 3,
+				"load watch: a load request in +0x50 clears at the frame seat, once");
+			Put(manager, 0x50, 0u);
+			Put(manager, 0x950, std::uint64_t{ 123456789 });  // the load started (and ran) since the last seat
+			*frame = 14;
+			ok = CallFrameSeat(image, queue);
+			Check(ok && Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes, 0 repair requests (after the load)") == 1 && Count(ReadLog(), "load: cleared") == 4,
+				"load watch: +0x950 moved while armed: cleared again, after the load");
+			Put(manager, 0x950, std::uint64_t{ 123456790 });  // a save: no request seen, no stop
+			*frame = 15;
+			ok = CallFrameSeat(image, queue);
+			Check(ok && Count(ReadLog(), "load: cleared") == 4, "load watch: +0x950 moved with no load request and no stop: a save, nothing cleared");
+			Put(image, kSaveLoadManager, static_cast<void*>(nullptr));
+		}
 		*mainId = 0;
 		*frame = 0;
 		StubRunQueue(image, false);

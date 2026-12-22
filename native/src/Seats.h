@@ -54,6 +54,7 @@ namespace swl
 		kData_KeywordShowWorn,
 		kData_EngineMainThread,  // u32: the engine's main thread id, stored once at startup (0x1898895)
 		kData_EngineFrame,       // u32: the main loop's frame counter, +1 per finished main-loop pass (0x1888ACC)
+		kData_SaveLoadManager,   // void*: the save/load manager; S10 reads its request word and last start (LoadWatch.h)
 		kSeatCount
 	};
 
@@ -64,6 +65,14 @@ namespace swl
 		kRange_ShownInUI,     // IsItemShownInUI: the worn-armour owner clause
 		kRange_MainThreadStore,  // startup: GetCurrentThreadId() stored to the engine main thread id
 		kRange_FrameCount,       // the main-loop pass increments the frame counter
+		// Load detection at S10 (LoadWatch.h): what the watch reads and why its reading means a load.
+		kRange_SaveLoadManagerLoad,  // the request handler 0x18501B0 works on [0x5E6D6E8]
+		kRange_LoadRequestTest,      // ... and tests the load requests as the group 0x40D4 of +0x50
+		kRange_ConsoleLoadRequest,   // the console `load` (by name) requests with bit 0x4000 of +0x50
+		kRange_LoadStartStamp,       // every load (0x1841460) stores its start time at +0x950
+		kRange_SaveStartStamp,       // every save (0x183C590) stores its start time at +0x950
+		kRange_PassRunsRequests,     // the main-loop pass calls 0x18844B0 at 0x18889CB, after the seat S10
+		kRange_RequestsRun,          // 0x18844B0 calls the request handler 0x18501B0 at 0x18846B5
 		kRangeCount
 	};
 

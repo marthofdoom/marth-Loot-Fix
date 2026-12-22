@@ -16,6 +16,7 @@
 #include "FrameGate.h"
 #include "Game.h"
 #include "LoadEpoch.h"
+#include "LoadWatch.h"
 #include "Log.h"
 #include "Loot.h"
 #include "MaskFix.h"
@@ -259,8 +260,49 @@ namespace
 		log::Line("load: cleared %zu clothes jobs, %zu notes, %zu repair requests%s", jobs, notes, repairs, where);
 	}
 
+	// Fix round "run 6: load detection" (LoadWatch.h): SFSE 0.2.21 never sends PreLoadGame, so the seat watches the
+	// engine's save/load manager. Main thread, first thing of every run, before any job.
+	LoadWatch     g_loadWatch;
+	std::uint64_t g_lastRunMs = 0;
+
+	void WatchForLoad()
+	{
+		const std::uint64_t now = GetTickCount64();
+		const std::uint64_t gap = g_lastRunMs != 0 ? now - g_lastRunMs : 0;
+		g_lastRunMs = now;
+		const auto* const manager = static_cast<const std::uint8_t*>(*engine::g.saveLoadManager);
+		if (!manager) {
+			return;  // not made yet (it is made at startup, 0x1839C60)
+		}
+		const std::uint32_t requests = *reinterpret_cast<const volatile std::uint32_t*>(manager + kSaveLoad_Requests);
+		const std::uint64_t stamp = *reinterpret_cast<const volatile std::uint64_t*>(manager + kSaveLoad_OpStart);
+		char                where[160];
+		switch (WatchLoad(g_loadWatch, requests, stamp, gap)) {
+		case LoadSeen::None:
+			return;
+		case LoadSeen::Requested:
+			std::snprintf(where, sizeof(where), " (a load was requested: requests %04X)", requests);
+			break;
+		case LoadSeen::Loaded:
+			std::snprintf(where, sizeof(where), " (after the load)");
+			break;
+		case LoadSeen::GapLoad:
+			std::snprintf(where, sizeof(where), " (a save or load started with no request seen and the main loop stopped %llu ms: taken as a load)",
+				static_cast<unsigned long long>(gap));
+			break;
+		case LoadSeen::NotALoad:
+			if (g_settings.logChecks) {
+				log::Line("load watch: a save started (no load request seen, main loop stopped %llu ms): nothing cleared", static_cast<unsigned long long>(gap));
+			}
+			return;
+		}
+		g_loadEpoch.Next();
+		ClearPending(where);
+	}
+
 	void RunJobs()
 	{
+		WatchForLoad();
 		if (g_clearAtSeat.exchange(false, std::memory_order_acq_rel)) {
 			char where[120];
 			std::snprintf(where, sizeof(where), " (at the frame seat: PreLoadGame came on thread %u, main thread %u, %s)",
@@ -553,9 +595,10 @@ namespace
 	// here every ring item pushed before is dropped at its pop. Then the main-thread lists are emptied: here when this is
 	// the engine's main thread and no job is on the stack (the jobs are the lists' only other users, all on that thread);
 	// else the next frame seat does it, before any job step (no frame seat runs during the load itself,
-	// PLAN-THREADING.md 6). Which thread SFSE 0.2.21 sends the message on is not READ (only PluginAPI.h of SFSE is
-	// used): the line says which way it went. SFSE sends no new-game message (PluginAPI.h: PreLoadGame and
-	// PostLoadGame only).
+	// PLAN-THREADING.md 6). The line says which way it went. Fix round "run 6: load detection": READ in
+	// sfse_1_16_244.dll (0.2.21) that SFSE never sends PreLoadGame, PostLoadGame or the save messages (its dispatcher
+	// 0x18000B410 is called only with types 0 to 3), so the frame seat's own watch (WatchForLoad) is what clears on a
+	// load; this stays for an SFSE that sends the message. SFSE sends no new-game message either.
 	void OnPreLoadGame()
 	{
 		g_loadEpoch.Next();

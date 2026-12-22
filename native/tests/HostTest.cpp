@@ -9,6 +9,7 @@
 #include "Game.h"
 #include "IdTable.h"
 #include "LoadEpoch.h"
+#include "LoadWatch.h"
 #include "LootSearch.h"
 #include "MaskRule.h"
 #include "Patch.h"
@@ -311,6 +312,20 @@ static void TestSeats(const char* exePath, const char* libPath)
 		          ripAt(0x17DF739, 4, 8) == stRva(selftest::kSt_TimeScaleGround) && image[0x8C72C] == 0x48 && image[0x8C72D] == 0x8D &&
 		          ripAt(0x8C72C, 3, 7) + 25 <= imageSize && std::memcmp(image.data() + ripAt(0x8C72C, 3, 7), "fCalendarTimeScaleGround", 25) == 0,
 			"self-test: fCalendarTimeScaleGround's value (0x5EA64E0) is what the calendar 0x17DF210 writes into TimeScale (0x17DF2CE, 0x17DF739)");
+		// T15's save (fix round "run 6: load detection"): the save folder 0x183A740 copies the My Games folder 0x5FD4260 and
+		// appends the value of the setting at 0x5904160, whose name (+0x18) is "sLocalSavePath:General" and whose value
+		// (+8) starts as "Saves\\"; the console load 0xC8A5D0 builds its file there (0xC8A664).
+		{
+			const std::uint64_t name = Get<std::uint64_t>(image, 0x5904178), value = Get<std::uint64_t>(image, 0x5904168);
+			const auto          text = [&](std::uint64_t va, const char* want) {
+				const std::size_t n = std::strlen(want) + 1;
+				return va >= 0x140000000 && va - 0x140000000 + n <= imageSize && std::memcmp(image.data() + (va - 0x140000000), want, n) == 0;
+			};
+			Check(ripAt(0x183A77C, 3, 7) == stRva(selftest::kSt_MyGamesFolder) && ripAt(0x183A789, 3, 7) == stRva(selftest::kSt_LocalSavePath) &&
+			          stRva(selftest::kSt_LocalSavePath) == 0x5904168 && text(name, "sLocalSavePath:General") && text(value, "Saves\\") &&
+			          direct(0xC8A664, 0x183A740),
+				"self-test: the save folder is [0x5FD4260] + sLocalSavePath's value (0x183A77C, 0x183A789); the console load names its file there");
+		}
 		Check(ripAt(0x18BD322, 3, 7) == drainOwner && direct(0x18BD32E, 0x22C8D10) && image[0x22C8DC7] == 0x89 && image[0x22C8DC8] == 0x2E &&
 		          ripAt(0x18BD3B7, 2, 10) == drainOwner,
 			"self-test: the drain 0x18BD310 write-locks 0x5F43DC8 (owner stored at 0x22C8DC7) and clears the owner at 0x18BD3B7");
@@ -388,6 +403,78 @@ static void TestSeats(const char* exePath, const char* libPath)
 			"S10: 0x18814C0 calls 0x1898870 (0x188155B, stores the id) and then the main loop 0x189D520 (0x1881564, loops back at 0x189DEF0), which calls the pass (0x189D7F6)");
 		Check(direct(0x188BADE, 0x2912A90) && direct(0x1885D72, 0x188B800) && direct(0x2912BF0, runQueue),
 			"S10: why not a gate on the SFSE task: after the inc the pass reaches 0x28D7FD0 inside the renderer's submit (0x1885D72 -> 0x188B800, 0x188BADE -> 0x2912A90, 0x2912BF0)");
+	}
+
+	// Load detection at S10 (fix round "run 6: load detection", LoadWatch.h), on the file.
+	{
+		const auto rel = [&](std::uint32_t site, std::uint32_t at, std::uint32_t length) {
+			std::int32_t r = 0;
+			if (site + length <= imageSize) {
+				std::memcpy(&r, image.data() + site + at, 4);
+			}
+			return static_cast<std::uint32_t>(static_cast<std::int64_t>(site) + length + r);
+		};
+		const auto direct = [&](std::uint32_t site, std::uint32_t target) { return site + 5 <= imageSize && image[site] == 0xE8 && rel(site, 1, 5) == target; };
+		const std::uint32_t manager = kSeats[kData_SaveLoadManager].rva;
+		Check(manager == 0x5E6D6E8 && kRanges[kRange_SaveLoadManagerLoad].At() == 0x18501C4 && rel(0x18501C4, 3, 7) == manager &&
+		          kRanges[kRange_LoadRequestTest].At() == 0x1850222 && image[0x1850225] == kSaveLoad_Requests &&
+		          Get<std::uint32_t>(image, 0x1850227) == kLoadRequestBits,
+			"load watch: 0x18501B0 loads the manager [0x5E6D6E8] (0x18501C4) and tests its +0x50 against 0x40D4 (0x1850222)");
+		Check(rel(0x1851E2A, 3, 7) == manager && kRanges[kRange_ConsoleLoadRequest].At() == 0x1851F47 && direct(0xC8A713, 0x1851E00),
+			"load watch: the console load lambda calls 0x1851E00 (0xC8A713), which sets 0x4000 on [0x5E6D6E8] (0x1851E2A, 0x1851F47)");
+		Check(kRanges[kRange_LoadStartStamp].At() == 0x184150D && Get<std::uint32_t>(image, 0x1841510) == kSaveLoad_OpStart &&
+		          kRanges[kRange_SaveStartStamp].At() == 0x183C5FD && Get<std::uint32_t>(image, 0x183C600) == kSaveLoad_OpStart,
+			"load watch: a load (0x184150D) and a save (0x183C5FD) store their start at +0x950");
+		Check(direct(0x18507CF, 0x1841460) && direct(0x185087B, 0x1841460) && direct(0x18508B2, 0x1841460) && direct(0x185090E, 0x1841460) &&
+		          direct(0x18422F3, 0x1841460) && direct(0x1850831, 0x1842110) && image[0x1841589] == 0xE9 && rel(0x1841589, 1, 5) == 0x1840F50,
+			"load watch: 0x18501B0 starts loads through 0x1841460 (bits 0x4, 0x40, 0x80, 0x4000; 0x10 via 0x1842110), which goes on to 0x1840F50");
+		Check(kRanges[kRange_PassRunsRequests].At() == 0x18889CB && direct(0x18889CB, 0x18844B0) && kRanges[kRange_RequestsRun].At() == 0x18846B5 &&
+		          direct(0x18846B5, 0x18501B0) && kSeats[kSeat_Frame].At() < 0x18889CB,
+			"load watch: the pass calls 0x18844B0 (0x18889CB, after the seat 0x1888504), which calls the request handler 0x18501B0 (0x18846B5)");
+		// Every E8 / E9 in .text and every pointer in the image to the load start, the request handler, its caller and
+		// 0x1842110: the ones named above and no other.
+		std::vector<std::uint32_t> load, handler, caller, viaBit10, pointers;
+		for (std::uint32_t at = 0x1000; at + 5 < 0x3A3F96C && at + 5 < imageSize; ++at) {
+			if (image[at] != 0xE8 && image[at] != 0xE9) {
+				continue;
+			}
+			const std::uint32_t target = rel(at, 1, 5);
+			(target == 0x1841460 ? load : target == 0x18501B0 ? handler : target == 0x18844B0 ? caller : target == 0x1842110 ? viaBit10 : pointers).push_back(at);
+		}
+		pointers.clear();
+		for (std::uint32_t at = 0; at + 8 <= imageSize; at += 8) {
+			const std::uint64_t v = Get<std::uint64_t>(image, at);
+			if (v == 0x141841460 || v == 0x1418501B0 || v == 0x1418844B0 || v == 0x141842110) {
+				pointers.push_back(at);
+			}
+		}
+		Check(load == std::vector<std::uint32_t>{ 0x18422F3, 0x18507CF, 0x185087B, 0x18508B2, 0x185090E } &&
+		          handler == std::vector<std::uint32_t>{ 0x18846B5 } && caller == std::vector<std::uint32_t>{ 0x18889CB } &&
+		          viaBit10 == std::vector<std::uint32_t>{ 0x1850831 } && pointers.empty(),
+			"load watch: 0x1841460 is called only from 0x18501B0 and 0x1842110, those two and 0x18844B0 each from one place, no pointer to any");
+	}
+
+	{
+		LoadWatch w;
+		Check(WatchLoad(w, 0, 100, 0) == LoadSeen::None, "load watch: first seat, nothing requested: nothing");
+		Check(WatchLoad(w, 0, 100, 16) == LoadSeen::None, "load watch: same start, nothing requested: nothing");
+		Check(WatchLoad(w, 0x4000, 100, 16) == LoadSeen::Requested && WatchLoad(w, 0x4000, 100, 16) == LoadSeen::None,
+			"load watch: a console load request clears once, not again while it waits");
+		Check(WatchLoad(w, 0, 200, 3165) == LoadSeen::Loaded && WatchLoad(w, 0, 200, 16) == LoadSeen::None,
+			"load watch: the start moved while armed: the load ran, cleared once");
+		Check(WatchLoad(w, 0, 300, 40) == LoadSeen::NotALoad, "load watch: the start moved with no request and no stop: a save, nothing cleared");
+		Check(WatchLoad(w, 0x2, 300, 16) == LoadSeen::None && WatchLoad(w, 0, 400, 5000) == LoadSeen::NotALoad,
+			"load watch: a save request seen, then the start moved after a long stop: still a save");
+		Check(WatchLoad(w, 0, 500, 5000) == LoadSeen::GapLoad, "load watch: the start moved with no request seen and the main loop stopped: taken as a load");
+		Check(WatchLoad(w, 0x40, 500, 16) == LoadSeen::Requested && WatchLoad(w, 0, 500, 16) == LoadSeen::None &&
+		          WatchLoad(w, 0, 600, 16) == LoadSeen::NotALoad,
+			"load watch: a request dropped without a load disarms; a later start is not taken as that load");
+		Check(WatchLoad(w, 0x80, 600, 16) == LoadSeen::Requested && WatchLoad(w, 0x10, 700, 3000) == LoadSeen::Loaded &&
+		          WatchLoad(w, 0x10, 800, 3000) == LoadSeen::Loaded,
+			"load watch: a request still there after its load stays armed for the next one");
+		LoadWatch first;
+		Check(WatchLoad(first, 0x4, 9, 0) == LoadSeen::Requested && WatchLoad(first, 0, 10, 0) == LoadSeen::Loaded,
+			"load watch: a request already there at the first seat is armed");
 	}
 
 	// Kinds must match what Main.cpp assumes about the order.

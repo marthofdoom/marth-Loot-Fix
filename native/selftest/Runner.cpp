@@ -168,6 +168,7 @@ namespace swl::selftest
 		bool              g_haveTick = false;
 		std::uint64_t     g_gapMs = 0;
 		bool              g_saveMade = false;
+		bool              g_saveDeleted = false;  // DeleteRunSave deleted at least one of its files
 
 		// OnGameMessage (any thread): SFSE's save and load messages.
 		std::atomic<std::uint64_t> g_saves{ 0 }, g_preLoads{ 0 }, g_loads{ 0 };
@@ -993,26 +994,51 @@ namespace swl::selftest
 
 	void DeleteRunSave(const char* when)
 	{
-		PWSTR documents = nullptr;
-		if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, &documents))) {
-			Out("save %s (%s): the Documents folder did not resolve; delete %s.sfs by hand", kRunSave, when, kRunSave);
-			return;
+		// Where the game wrote it (run 6: MO2 sends Documents\My Games\Starfield\__MO_Saves\ to the profile's saves),
+		// then the default folder. Only the three names below are ever deleted.
+		std::vector<std::wstring> folders;
+		const std::string         game = SaveFolder();
+		if (!game.empty()) {
+			const int length = MultiByteToWideChar(CP_UTF8, 0, game.c_str(), -1, nullptr, 0);
+			if (length > 1) {
+				std::wstring folder(static_cast<std::size_t>(length - 1), L'\0');
+				MultiByteToWideChar(CP_UTF8, 0, game.c_str(), -1, folder.data(), length);
+				if (folder.back() != L'\\' && folder.back() != L'/') {
+					folder += L'\\';
+				}
+				folders.push_back(folder);
+			}
 		}
-		const std::wstring folder = std::wstring(documents) + L"\\My Games\\Starfield\\Saves\\";
+		PWSTR documents = nullptr;
+		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, &documents))) {
+			const std::wstring folder = std::wstring(documents) + L"\\My Games\\Starfield\\Saves\\";
+			if (std::none_of(folders.begin(), folders.end(), [&](const std::wstring& f) { return _wcsicmp(f.c_str(), folder.c_str()) == 0; })) {
+				folders.push_back(folder);
+			}
+		}
 		CoTaskMemFree(documents);
 		const std::wstring base(kRunSave, kRunSave + sizeof(kRunSave) - 1);
 		std::uint32_t      deleted = 0;
-		for (const wchar_t* ext : { L".sfs", L".sfse" }) {
-			const std::wstring path = folder + base + ext;
-			if (DeleteFileW(path.c_str())) {
-				++deleted;
-				Out("save %s (%s): deleted %ls", kRunSave, when, path.c_str());
-			} else if (const DWORD error = GetLastError(); error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-				Out("save %s (%s): %ls not deleted (error %lu): delete it by hand", kRunSave, when, path.c_str(), static_cast<unsigned long>(error));
+		std::wstring       looked;
+		for (const std::wstring& folder : folders) {
+			looked += (looked.empty() ? L"" : L" and ") + folder;
+			for (const wchar_t* ext : { L".sfs", L".sfs.bak", L".sfse" }) {
+				const std::wstring path = folder + base + ext;
+				if (DeleteFileW(path.c_str())) {
+					++deleted;
+					Out("save %s (%s): deleted %ls", kRunSave, when, path.c_str());
+				} else if (const DWORD error = GetLastError(); error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+					Out("WARN save %s (%s): %ls not deleted (error %lu): the rig must delete it", kRunSave, when, path.c_str(), static_cast<unsigned long>(error));
+				}
 			}
 		}
-		if (deleted == 0) {
-			Out("save %s (%s): no file of it under %ls", kRunSave, when, folder.c_str());
+		if (deleted != 0) {
+			g_saveDeleted = true;
+		} else if (g_saveDeleted) {
+			Out("save %s (%s): nothing left of it", kRunSave, when);
+		} else {
+			Out("WARN save %s (%s): no %s.sfs, .sfs.bak or .sfse under %ls: the rig must delete them from the profile's saves", kRunSave, when,
+				kRunSave, looked.empty() ? L"(no folder resolved)" : looked.c_str());
 		}
 	}
 
