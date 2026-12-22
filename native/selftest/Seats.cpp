@@ -103,6 +103,13 @@ namespace swl::selftest
 			0x00, 0xC1, 0xE9, 0x0E, 0xF6, 0xC1, 0x01 };
 	}
 
+	namespace
+	{
+		// 0xC32580-0xC3258D (in GetGlobalValue's handler 0xC32510): je; cmp byte [rax+0x2E], 0x0A; jne; mov eax, [rax+0x48];
+		// mov [rbx], eax. A TESGlobal is form type 0x0A and its value is the float at +0x48.
+		constexpr std::uint8_t kGlobalValue[] = { 0x74, 0x0B, 0x80, 0x78, 0x2E, 0x0A, 0x75, 0x05, 0x8B, 0x40, 0x48, 0x89, 0x03 };
+	}
+
 	const Range kStRanges[kStRangeCount] = {
 		{ "Debug.ExecuteConsole tail jump into the console line executor", 117306, 0x20034E0, 0x1E, sizeof(kExecuteConsoleTail), kExecuteConsoleTail },
 		{ "PickLastRef reads the last-created list", 66838, 0xC67530, 0xF, sizeof(kPickLastRef), kPickLastRef },
@@ -119,5 +126,6 @@ namespace swl::selftest
 		{ "console line executor queues each statement", 113576, 0x1EA1E10, 0x4C0, sizeof(kConsoleEnqueue), kConsoleEnqueue },
 		{ "the pass runs the console line queue", 99398, 0x1885CB0, 0x667, sizeof(kConsoleDrain), kConsoleDrain },
 		{ "Disable skips a reference with form flag 0x800", 65973, 0xC28C50, 0x69, sizeof(kDisableTest), kDisableTest },
+		{ "GetGlobalValue: a TESGlobal (type 0x0A) holds its float at +0x48", 66066, 0xC32510, 0x70, sizeof(kGlobalValue), kGlobalValue },
 	};
 }

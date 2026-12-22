@@ -110,6 +110,9 @@ Marks, as in `PLAN-V1.md`:
 | `sSoakCell` | `NewAtlantisSpaceport` | soak after the run (13): cell for `coc`; empty = no soak |
 | `sSoakMarker` | `00004D83` | soak: reference the player is then moved to (`player.moveto`); empty = none |
 | `iSoakSeconds` | 1500 | soak: seconds in the scene, counted from arrival; 0 = no soak |
+| `iSoakTimescaleAt` | 240 | soak: seconds into the soak at which the timescale is changed; 0 = never |
+| `iSoakTimescaleFor` | 240 | soak: seconds the changed timescale is kept, counted from its effect |
+| `fSoakTimescale` | 40 | soak: the timescale used for that span (the base game's is 20) |
 
 - Start condition, checked each frame in `Tick`: the mod is installed;
   the player has a process and a parent cell (`+0x228`, `+0xB0`, the
@@ -208,7 +211,9 @@ Offset added: reference handle `u32` at `+0x24` (**READ** 0x2B7074,
 Ranges added after self-test run 2 (3.2): "console line executor queues
 each statement" (0x1EA1E10 + 0x4C0, 28 bytes), "the pass runs the
 console line queue" (0x1885CB0 + 0x667, 21 bytes), and the Disable test
-above. Dev table: 14 rows, 15 ranges.
+above. Dev table: 14 rows, 15 ranges. ST-B adds the range "GetGlobalValue: a TESGlobal (type 0x0A) holds its
+float at +0x48" (id 66066, 0xC32510 + 0x70, 13 bytes; **READ** 0xC32582 `cmp byte [rax+0x2E], 0x0A`, 0xC32588 `mov eax,
+[rax+0x48]`), for the soak's timescale probe (13): 14 rows, 16 ranges. TimeScale is GLOB 0x3A (**DATA**, FLTV 20.0).
 
 ### 3.2 The console line executor (the main driver)
 
@@ -618,9 +623,9 @@ says nothing about the mod), SKIP (input missing, for example no ESM).
 | T04 | corpse.console | spawn B, kill, settle; `unequipall`; then `equipitem` its clothes form | cache becomes 18 after the first; clothes entry worn and cache still 18 after the second; `mask B 07->18 by=engine` line when B is past dying at that check; while B is still dying (life 1; run 3: both console kills stayed at 1 for the whole test, `tcai` on) the repair job holds S5's request and writes nothing, so then no `mask B` or `repair B` line (the 18 is the engine's own store of S5's value) |
 | T05 | hidden.suit | spawn C; stage 4.4 with clothes; snapshot; kill; settle; then take the clothes | mask before death has bits 1, 2, 4 clear; one `strip C item=` line per worn suit, helmet, pack, none with FAILED; each such form's total fell by exactly 1; none worn; out handle 0 for each; player counts unchanged; no `clothes C added`; cache unchanged by the death; clothes listed; after the take: cache 18, nothing worn |
 | T06 | hidden.noclothes | spawn C2; hide by "av" without clothes (nudge: `unequipitem` and `equipitem` its pack); kill | as T05 for the strip; line `clothes C2 none: no suit worn`; cache 18 |
-| T07 | hidden.spare | spawn D; `additem` one more of its worn suit's form; note both instance pointers; stage 4.4; kill | PASS: one strip line for the suit, the suit form's total is 1, that entry is unworn and has the spare's instance. PASS with note: a `FAILED: still worn` line and both copies still there. FAIL: the spare is gone, or the total is off |
+| T07 | hidden.spare | two bodies in turn, each staged by "av" (no clothes) and killed. "found": spawn D, `additem` one more of its worn suit's form (appended after the worn entry). "earlier": spawn D2, `additem`, then `unequipitem` and `equipitem` the suit, to put the worn entry behind the spare. Before each kill the layout of the suit's entries is read from the snapshot (strip by the worn entry, PLAN-V1 3.5): worn entry of 1 with nothing of the object before it = found; an entry of the object before it = earlier copy; worn entry of more than 1 = worn stack | per body, the expectation its layout gives. Found: one strip line for the suit without FAILED, the suit form's total fell by exactly 1, what is left of it is 1 entry, unworn, with the spare's instance; out handle 0. Earlier copy / worn stack: the matching `FAILED` line; the same total and every entry of the object still there (instances compared), still worn, no removal call (tap). Both: helmet and pack as in T05; nothing reached the player. Row: FAIL on any BAD check; else INVALID when a body's layout is not the one asked for (found for D, earlier copy for D2) or its staging failed; else PASS |
 | T08 | hidden.helmet | spawn E; stage "helmet hidden" (mask 15); kill | exactly one strip line, for the helmet; suit and pack still worn and listed; clothes added and worn; cache 15 |
-| T09 | death.no3d | 4.9 with pirate F; settle 600 frames | either `strip F none: no mask at death`, then nothing removed, every worn piece listed, cache = rule from 7 on the worn set; or strip lines that match the mask the row reports |
+| T09 | death.no3d | 4.9 with pirate F: kill in the Tick the spawn resolves (one frame after `placeatme` ran); settle up to 900 frames (with no mask known the clothes job waits up to 600 frames while dying, and under `tcai` the body stays dying) | either `strip F none: ...` (no mask at death, or still dying after 600 frames), then nothing removed, every worn piece listed, and, once past dying, cache = rule from 7 on the worn set; or strip lines, each removed piece gone and not worn with out handle 0, nothing else removed; never both |
 | T10 | resurrect | spawn G, kill, settle, snapshot; `resurrect`; wait alive; snapshot; kill; settle | second death: `kept=` line, or `added=` only if no body-apparel entry was carried at that death; never two sets added for one death |
 | T11 | unconscious | spawn H; 4.7 | life state as reported; not `Eligible`; `LootableCount` of the worn suit = total - 1; mask unchanged |
 | T12 | bleedout | spawn I; 4.8 | same as T11 for the state reported |
@@ -793,6 +798,7 @@ own check lines between a test's `BEGIN` and `ROW`.
 [selftest] RUN soak start cell=<cell> marker=<id|none> seconds=<n> from.cell=<id> wall=<yyyy-mm-dd hh:mm:ss> (...)
 [selftest] SOAK begin seconds=<n> cell=<id> wall=<...>
 [selftest] SOAK minute=<n> seconds=<n> frames=<n> fps=<f> total.frames=<n> cell=<id> in.world=<0|1>
+[selftest] SOAK timescale <old>-><new> wall=<hh:mm:ss.mmm>
 [selftest] RUN soak end reason=<done|travel.timeout> seconds=<n> frames=<n> fps=<f> cell=<id> wall=<...>
 ```
 
@@ -812,7 +818,7 @@ FACT run wall.ms=<n> frames=<n> fps=<f>
 FACT unconscious life=<n>
 FACT bleedout life=<n>
 FACT resurrect suits.before=<n> suits.after=<n> clothes.before=<n> clothes.after=<n>
-FACT hide route=<place|av|force> av.alone=<0|1>
+FACT hide route=<place|av|none> av.alone=<0|1> id=<id> mask=<hex>
 FACT load nocell.frames=<n> seconds=<n>
 FACT cellreturn id=<id> process.rebuilt=<0|1> cache0.frames=<n> first.mask=<hex> repair.lines=<n>
 FACT price value=1000 base=<f> got=<f> ratio=<f>
@@ -914,7 +920,7 @@ ST-E (part flags, 7.3 item 1) is a later plan of its own.
 
 ---
 
-## 13. How to run (stage ST-A is built: T00 to T04)
+## 13. How to run (stages ST-A and ST-B are built: T00 to T10)
 
 1. **Build.** `native/build.sh` (the usual `MSVC_BIN`, `SF_EXE`, `SF_LIB`) builds the release DLL in
    `native/build/msvc/` and the dev DLL in `native/build/msvc-dev/` (`LOOTFIX_DEV_SELFTEST=0` skips the dev one).
@@ -927,24 +933,40 @@ ST-E (part flags, 7.3 item 1) is a later plan of its own.
    bRun=1
    ; frames the player must be in the world before the run starts (default 600)
    iStartFrames=600
-   ; empty = all built tests; a partial list must keep T01 before T02 before T03 (T00 always runs)
+   ; empty = all built tests; a partial list must keep T01 before T02 before T03 (T00 always runs); T04 to T10 stand alone
    sTests=
    ; soak for performance runs, after the tests and the cleanup (empty cell or 0 seconds: none)
    sSoakCell=NewAtlantisSpaceport
    sSoakMarker=00004D83
    iSoakSeconds=1500
+   ; soak timescale probe: change it at this many seconds into the soak (0 = never), for this long, to this value
+   iSoakTimescaleAt=240
+   iSoakTimescaleFor=240
+   fSoakTimescale=40
    ```
 
    `sHomeCell`, `sAwayCell` and `bProbeProcessFree` are read and logged but not used yet (ST-C, ST-D).
    The shipped `marthLootFix.ini` is not touched; a run forces `bLogChecks` on for that session.
 3. **Start.** New game, `coc QASmoke`, then leave the game alone (no menus). The run starts by itself once the player
    has been in the world for `iStartFrames` frames, spawns and kills its own pirates next to the player, and cleans
-   up. ST-A takes one to two minutes; the watchdog ends the tests after 10 minutes (the soak, 5, comes on top).
+   up. T00 to T10 take two to four minutes; the watchdog ends the tests after 10 minutes (the soak, 5, comes on top).
 4. **Read the result** in `Documents/My Games/Starfield/SFSE/Logs/marthLootFix.log`:
    `grep '\[selftest\]' marthLootFix.log`. The PASS/FAIL table follows `[selftest] ==== SUMMARY ====`, then
    `TOTAL pass=.. fail=.. invalid=.. skip=..` and `RUN end cleanup=ok`. On a FAIL read that test's
    `CHECK ... BAD got=.. want=..` lines first (between its `BEGIN` and `ROW`); the mod's own check lines in the same
    stretch show what the mod did. A dev DLL with no trigger file logs `ini: ... not found: no run` and does nothing else.
+   **ST-B (T05 to T10).** Each test spawns its own pirates (T07 two, one after the other), stages them on the living
+   (plan 4.4: `additem`/`equipitem` of `Clothes_Miner_Jumpsuit` 0x1D1D7 for T05, `setav ActorShouldForceHideSpacesuit_AV 1`
+   and `setav ActorShouldForceHideSpacesuitHelmet_AV 1`, then the nudge `unequipitem`/`equipitem` of the clothes, else the
+   pack, else the helmet), checks the mask, and only then kills. The route that took is in `STEP .. staged route=` and
+   `FACT hide route= av.alone= id= mask=`; staging that does not reach the mask is INVALID (`staging did not hide: mask ..`),
+   never FAIL. Route "force" (writing a condition form) is not built. What to read on a FAIL: the test's `CHECK .. BAD`
+   lines; the strip's verdict per piece is `<piece>.line`, `.removed.one`, `.not.worn`, `.no.world.ref` (the out handle of
+   the strip's own removal call, from the strip tap), `.player.unchanged`, or for a refusal `.refused.line`,
+   `.nothing.deleted`, `.still.worn`, `.no.removal.call`; `strip.lines` counts them. T07's checks are prefixed `found.` and
+   `earlier.`, and its row reason names the layout each body got (`STEP T07 spare layout ..`). T09 waits up to 900
+   frames (about 4 s in QASmoke) for the clothes job, which waits 600 frames while a body with no known mask is dying.
+   T10's `FACT resurrect` counts suits and clothes carried after the first death and after `resurrect`.
 5. **Soak (optional, on by default).** After `RUN end cleanup=ok` the run turns on `tgm` (the player cannot die) and
    `tdetect` (nobody detects anyone, so no fight starts; AI stays on, so the crowd keeps its load), then
    `coc <sSoakCell>`. Once the player is in the world in another cell for 300 frames and 5 s, it runs
@@ -954,6 +976,13 @@ ST-E (part flags, 7.3 item 1) is a later plan of its own.
    no camera turn and opens no menu: do not touch the game during it. A travel that does not arrive in 180 s ends it
    (`reason=travel.timeout`). No soak when the cleanup left actors or the run's toggles are on. Watchdogs per phase:
    10 minutes for the tests, 20 s for the cleanup, 180 s for the travel, `iSoakSeconds` for the soak.
+   - **Timescale probe** (does a periodic hitch, ~61 s apart, follow game time?): at `iSoakTimescaleAt` seconds into
+     the soak the run reads the TimeScale global (GLOB 0x3A, the float at +0x48 that the console GetGlobalValue reads;
+     if it does not resolve, 20 is assumed and logged), sends `set timescale to <fSoakTimescale>`, waits for the global
+     to read that value (at most 300 frames), and logs `SOAK timescale <old>-><new> wall=<hh:mm:ss.mmm>`. After
+     `iSoakTimescaleFor` seconds it puts the old value back and logs the same line. If the soak ends first, the old
+     value is put back (and waited for) before `RUN soak end`. Compare the hitch spacing in the SOAK minute lines (or a
+     frame-time capture) before, during and after: if it follows game time it is twice as frequent at 40.
    - Default scene, **DATA** (Starfield.esm): `NewAtlantisSpaceport` is an exterior CELL (0x125B6) of the worldspace
      `NewAtlantis` (0x1251B); `00004D83` is `NA_NAT_SpaceportMarkerRef`, an `XMarkerHeading` (base 0x34) in that
      worldspace's persistent cell (0x1251C) at the spaceport, where the transit places the player. Busy: the spaceport

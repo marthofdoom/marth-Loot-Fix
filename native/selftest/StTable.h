@@ -49,6 +49,7 @@ namespace swl::selftest
 		kStRange_ConsoleEnqueue,      // the console line executor queues each statement (slot of 0x130 bytes, 0x1EA1870)
 		kStRange_ConsoleDrain,        // the pass's 0x1885CB0 runs the console line queue (0x1EA3130 on *0x61E26B0)
 		kStRange_DisableTest,         // Disable: a reference with form flag 0x800 (+0x20) is already disabled
+		kStRange_GlobalValue,         // GetGlobalValue: a form of type 0x0A (TESGlobal) holds its float at +0x48
 		kStRangeCount
 	};
 
@@ -61,6 +62,12 @@ namespace swl::selftest
 	// TESForm flags (u32 at +0x20) and the disabled bit the console Disable tests (0xC28CB9 to 0xC28CC4).
 	inline constexpr std::size_t   kForm_Flags = 0x20;
 	inline constexpr std::uint32_t kFormFlag_Disabled = 0x800;
+
+	// TESGlobal (form type 0x0A): its float value at +0x48 (READ 0xC32582 to 0xC3258B, the console GetGlobalValue).
+	// TimeScale is GLOB 0x3A (DATA, Starfield.esm: FLTV 20.0).
+	inline constexpr std::uint8_t  kType_Global = 0x0A;
+	inline constexpr std::size_t   kGlobal_Value = 0x48;
+	inline constexpr std::uint32_t kGlobal_TimeScale = 0x3A;
 
 	// Quick-loot reason (0x147D38C).
 	inline constexpr std::uint32_t kReason_QuickLoot = 0x2A;

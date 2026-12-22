@@ -56,6 +56,9 @@ namespace swl::selftest
 	bool          PlayerInWorld();        // a process and a parent cell, as SellPerk.cpp tests it
 	std::uint32_t CellIdOf(const void* actor);  // form id of the parent cell, 0 without one
 	bool          Disabled(const void* ref);    // form flag 0x800 (+0x20), the bit the console Disable tests
+	// The TimeScale global (GLOB 0x3A) as the console GetGlobalValue reads it: form type 0x0A, float at +0x48. False
+	// when the form is missing or not a global.
+	bool          ReadTimescale(float& value);
 
 	std::uint32_t LifeOf(const void* actor);
 	std::uint32_t CacheOf(void* actor);   // the cached mask, 0 without a process
@@ -170,6 +173,14 @@ namespace swl::selftest
 	std::uint64_t LineMark();
 	// A line since `mark` that starts with `start` and, when given, contains `contains`. Copies it to `got`.
 	bool SawLine(std::uint64_t mark, const std::string& start, const char* contains = nullptr, std::string* got = nullptr);
+
+	// Every such line since `mark`, in order (the same ring and the same lost-line accounting as SawLine).
+	std::vector<std::string> LinesSince(std::uint64_t mark, const std::string& start);
+
+	// The strip tap (NoteStripRemoval): one note per removal call the strip made, in order. StripTapOf finds the
+	// first note since `mark` for {actor, form} and gives its out handle; false: the strip made no removal call for it.
+	std::uint64_t StripTapMark();
+	bool          StripTapOf(std::uint64_t mark, std::uint32_t actor, std::uint32_t form, std::uint32_t& outHandle);
 
 	// Lines the run may have missed: the mod's log dropped a line past its size cap (OnLogDropped), or SawLine was
 	// asked about lines already gone from the ring. Only grows. A test that would FAIL while it grew is INVALID.

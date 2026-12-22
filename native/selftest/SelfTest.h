@@ -9,6 +9,7 @@
 #include "FrameGate.h"
 #include "SeatCheck.h"
 
+#include <cstdint>
 #include <string>
 
 namespace swl::selftest
@@ -45,4 +46,10 @@ namespace swl::selftest
 
 	// log::Line dropped a line (the log is past its size cap). Counts only.
 	void OnLogDropped();
+
+	// Strip.cpp, right after the strip's removal call (Actor::RemoveItem's original, through the S9 gateway): the
+	// body, the piece's form and the out handle that call wrote. 0xB66680 zeroes it at entry (0xB666B9) and
+	// Actor::RemoveItem copies it out (0x19480E0); a reference dropped into the world would show here (plan 5, "no
+	// world reference"). Main thread (the clothes job in S10). Stores only: no log line, no engine call.
+	void NoteStripRemoval(std::uint32_t actorId, std::uint32_t formId, std::uint32_t outHandle);
 }

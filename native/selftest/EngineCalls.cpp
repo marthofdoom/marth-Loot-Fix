@@ -190,6 +190,16 @@ namespace swl::selftest
 		return cell ? game::At<std::uint32_t>(cell, game::kForm_Id) : 0;
 	}
 
+	bool ReadTimescale(float& value)
+	{
+		void* const global = engine::g.lookupForm(kGlobal_TimeScale);
+		if (!global || game::FormType(global) != kType_Global) {
+			return false;
+		}
+		value = game::At<float>(global, kGlobal_Value);
+		return true;
+	}
+
 	bool Disabled(const void* ref) { return (game::At<std::uint32_t>(ref, kForm_Flags) & kFormFlag_Disabled) != 0; }
 	void*         Player() { return g_refs.player ? *g_refs.player : nullptr; }
 

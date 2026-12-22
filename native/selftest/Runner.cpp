@@ -44,6 +44,11 @@ namespace swl::selftest
 			std::string   soakCell = "NewAtlantisSpaceport";
 			std::string   soakMarker = "00004D83";
 			std::uint32_t soakSeconds = 1500;
+			// Soak timescale probe: does a periodic hitch follow game time? At timescaleAt seconds into the soak the
+			// TimeScale global goes to timescale for timescaleFor seconds, then back. timescaleAt 0: off.
+			std::uint32_t timescaleAt = 240;
+			std::uint32_t timescaleFor = 240;
+			float         timescale = 40.0f;
 		};
 
 		enum class State : std::uint8_t
@@ -86,6 +91,12 @@ namespace swl::selftest
 			std::uint64_t     startFrame = 0;
 			std::uint64_t     minuteFrame = 0;
 			std::uint32_t     minutes = 0;
+			// Timescale probe: 0 not yet, 1 set issued (waiting for the effect), 2 changed, 3 restore issued, 4 done.
+			std::uint32_t     ts = 0;
+			float             tsOld = 20.0f;
+			float             tsWant = 20.0f;
+			std::uint64_t     tsFrame = 0;  // frame the last timescale line was issued
+			Clock::time_point tsSince;      // the change took effect (2)
 		};
 		SoakState g_soak;
 
@@ -211,6 +222,13 @@ namespace swl::selftest
 				} else if (key == "isoakseconds") {
 					const unsigned long seconds = std::strtoul(value.c_str(), nullptr, 10);
 					ini.soakSeconds = seconds > 86400ul ? 86400u : static_cast<std::uint32_t>(seconds);
+				} else if (key == "isoaktimescaleat") {
+					ini.timescaleAt = static_cast<std::uint32_t>(std::min<unsigned long>(std::strtoul(value.c_str(), nullptr, 10), 86400ul));
+				} else if (key == "isoaktimescalefor") {
+					ini.timescaleFor = static_cast<std::uint32_t>(std::min<unsigned long>(std::strtoul(value.c_str(), nullptr, 10), 86400ul));
+				} else if (key == "fsoaktimescale") {
+					const float f = std::strtof(value.c_str(), nullptr);
+					ini.timescale = f > 0.0f && f <= 10000.0f ? f : ini.timescale;
 				} else if (key == "bprobeprocessfree") {
 					ini.probe = value == "1";
 				} else {
@@ -249,7 +267,7 @@ namespace swl::selftest
 				const bool digits = id.size() == 3 && id[0] == 'T' && std::isdigit(static_cast<unsigned char>(id[1])) &&
 				                    std::isdigit(static_cast<unsigned char>(id[2]));
 				if (digits && std::strtoul(id.c_str() + 1, nullptr, 10) <= 18) {
-					g_notBuilt.push_back(id);  // a test of a later stage (ST-B to ST-D)
+					g_notBuilt.push_back(id);  // a test of a later stage (ST-C, ST-D)
 					continue;
 				}
 				Out("RUN refused: sTests names %s, which is not a test", id.c_str());
@@ -320,7 +338,7 @@ namespace swl::selftest
 				AddRow(g_plan[i]->id, g_plan[i]->name, Result::Invalid, restReason);
 			}
 			for (const std::string& id : g_notBuilt) {
-				AddRow(id.c_str(), "(later stage)", Result::Skip, "not built yet (ST-A has T00 to T04)");
+				AddRow(id.c_str(), "(later stage)", Result::Skip, "not built yet (ST-B has T00 to T10)");
 			}
 			g_index = g_plan.size();
 			g_runMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_start).count());
@@ -361,8 +379,83 @@ namespace swl::selftest
 			BeginSoak();
 		}
 
+		std::string WallMs()
+		{
+			SYSTEMTIME now{};
+			GetLocalTime(&now);
+			char text[32];
+			std::snprintf(text, sizeof(text), "%02u:%02u:%02u.%03u", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+			return text;
+		}
+
+		constexpr std::uint64_t kTimescaleWait = 300;  // frames the set line's effect is waited for
+
+		void TimescaleIssue(float to)
+		{
+			g_soak.tsWant = to;
+			g_soak.tsFrame = g_frame;
+			Console("set timescale to %g", static_cast<double>(to));
+		}
+
+		// One frame of the timescale probe (states in SoakState::ts). `ending`: the soak is over; restore first.
+		// True while it still needs frames before the soak may end.
+		bool TimescaleStep(std::uint64_t seconds, bool ending)
+		{
+			SoakState& k = g_soak;
+			if (k.ts == 0) {
+				if (ending || g_ini.timescaleAt == 0 || seconds < g_ini.timescaleAt) {
+					return false;
+				}
+				float now = 0.0f;
+				if (ReadTimescale(now)) {
+					k.tsOld = now;
+				} else {
+					k.tsOld = 20.0f;
+					Out("SOAK timescale: the TimeScale global (0000003A) did not resolve: 20 assumed as the old value");
+				}
+				TimescaleIssue(g_ini.timescale);
+				k.ts = 1;
+				return true;
+			}
+			if (k.ts == 1 || k.ts == 3) {
+				float      now = 0.0f;
+				const bool read = ReadTimescale(now);
+				const bool took = read && now > k.tsWant - 0.001f && now < k.tsWant + 0.001f && ConsolePending() == 0;
+				const bool late = g_frame - k.tsFrame >= kTimescaleWait;
+				if (!took && !late) {
+					return true;
+				}
+				const float from = k.ts == 1 ? k.tsOld : g_ini.timescale;
+				Out("SOAK timescale %g->%g wall=%s%s", static_cast<double>(from), static_cast<double>(k.tsWant), WallMs().c_str(),
+					took ? "" : read ? " (effect not seen after 300 frames: the global reads differently)" : " (effect not seen: the global does not resolve)");
+				if (k.ts == 1) {
+					k.ts = 2;
+					k.tsSince = Clock::now();
+					if (ending) {
+						TimescaleIssue(k.tsOld);
+						k.ts = 3;
+					}
+				} else {
+					k.ts = 4;
+				}
+				return k.ts != 4 && ending;
+			}
+			if (k.ts == 2 && (ending || SecondsSince(k.tsSince) >= g_ini.timescaleFor)) {
+				TimescaleIssue(k.tsOld);
+				k.ts = 3;
+				return true;
+			}
+			return false;
+		}
+
 		void EndSoak(const char* reason)
 		{
+			if (g_soak.ts == 1 || g_soak.ts == 2 || g_soak.ts == 3) {
+				// Not reached by the paths built (SoakStep restores first; the travel never changes it): a guard.
+				Console("set timescale to %g", static_cast<double>(g_soak.tsOld));
+				Out("SOAK timescale ->%g wall=%s (restored at the soak's end, effect not waited for)", static_cast<double>(g_soak.tsOld), WallMs().c_str());
+				g_soak.ts = 4;
+			}
 			SoakTogglesOff();
 			const std::uint64_t ms = g_soak.startFrame ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_soak.start).count()) : 0;
 			const std::uint64_t frames = g_soak.startFrame ? g_frame - g_soak.startFrame : 0;
@@ -432,7 +525,13 @@ namespace swl::selftest
 					static_cast<unsigned long long>(seconds), static_cast<unsigned long long>(frames), static_cast<double>(frames) / 60.0,
 					static_cast<unsigned long long>(g_frame - g_soak.startFrame), CellIdOf(Player()), PlayerInWorld());
 			}
-			if (seconds >= g_ini.soakSeconds) {
+			const bool ending = seconds >= g_ini.soakSeconds;
+			// Every exit of the soak puts the timescale back first (EndSoak itself only runs once that is done; the
+			// travel never changes it).
+			if (TimescaleStep(seconds, ending)) {
+				return;
+			}
+			if (ending) {
 				EndSoak("done");
 			}
 		}
@@ -536,9 +635,10 @@ namespace swl::selftest
 		for (const std::string& id : g_ini.tests) {
 			tests += (tests.empty() ? "" : ",") + id;
 		}
-		Out("ini: bRun=%d iStartFrames=%u sHomeCell=%s sAwayCell=%s sTests=%s bProbeProcessFree=%d sSoakCell=%s sSoakMarker=%s iSoakSeconds=%u", g_ini.run,
-			g_ini.startFrames, g_ini.home.c_str(), g_ini.away.c_str(), tests.empty() ? "(all)" : tests.c_str(), g_ini.probe, g_ini.soakCell.c_str(),
-			g_ini.soakMarker.c_str(), g_ini.soakSeconds);
+		Out("ini: bRun=%d iStartFrames=%u sHomeCell=%s sAwayCell=%s sTests=%s bProbeProcessFree=%d sSoakCell=%s sSoakMarker=%s iSoakSeconds=%u "
+		    "iSoakTimescaleAt=%u iSoakTimescaleFor=%u fSoakTimescale=%g",
+			g_ini.run, g_ini.startFrames, g_ini.home.c_str(), g_ini.away.c_str(), tests.empty() ? "(all)" : tests.c_str(), g_ini.probe,
+			g_ini.soakCell.c_str(), g_ini.soakMarker.c_str(), g_ini.soakSeconds, g_ini.timescaleAt, g_ini.timescaleFor, static_cast<double>(g_ini.timescale));
 		if (g_ini.probe) {
 			Out("ini: bProbeProcessFree=1 is ignored: the ST-D probe is not built yet");
 		}

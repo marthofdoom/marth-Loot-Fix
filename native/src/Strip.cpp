@@ -8,6 +8,9 @@
 #include "LootSearch.h"
 #include "MaskRule.h"
 #include "Settings.h"
+#ifdef LOOTFIX_DEV_SELFTEST
+#include "SelfTest.h"
+#endif
 
 #include <cstddef>
 #include <iterator>
@@ -144,6 +147,9 @@ namespace swl::strip
 				// Actor::RemoveItem's original, through the S9 gateway: our S9 code does not see it, the engine does all
 				// of it (TESObjectREFR::RemoveItem: unequip of the named worn entry, then its removal).
 				loot::g_removeItem(actor, &outHandle, &request);
+#ifdef LOOTFIX_DEV_SELFTEST
+				selftest::NoteStripRemoval(game::FormId(actor), game::FormId(p.object), outHandle);
+#endif
 				if (void* const registry = *engine::g.handleRegistry; registry) {
 					engine::g.releaseItemHandle(registry, &handle);
 				}

@@ -23,6 +23,16 @@ namespace swl::selftest
 
 		constexpr char kPrefix[] = "[selftest] ";
 
+		// The strip tap (NoteStripRemoval). Main thread only. Bounded: a long soak with many deaths stops adding.
+		struct StripNote
+		{
+			std::uint32_t actor;
+			std::uint32_t form;
+			std::uint32_t outHandle;
+		};
+		constexpr std::size_t  kStripNotes = 4096;
+		std::vector<StripNote> g_strips;
+
 		void NoteDying(const char* line)
 		{
 			// "dying <8 hex> life1=<n> frames" (Clothes.cpp)
@@ -60,6 +70,26 @@ namespace swl::selftest
 
 	void OnLogDropped() { ++g_lost; }
 
+	void NoteStripRemoval(std::uint32_t actorId, std::uint32_t formId, std::uint32_t outHandle)
+	{
+		if (g_strips.size() < kStripNotes) {
+			g_strips.push_back({ actorId, formId, outHandle });
+		}
+	}
+
+	std::uint64_t StripTapMark() { return g_strips.size(); }
+
+	bool StripTapOf(std::uint64_t mark, std::uint32_t actor, std::uint32_t form, std::uint32_t& outHandle)
+	{
+		for (std::size_t i = static_cast<std::size_t>(mark); i < g_strips.size(); ++i) {
+			if (g_strips[i].actor == actor && g_strips[i].form == form) {
+				outHandle = g_strips[i].outHandle;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	std::uint64_t LostLines() { return g_lost; }
 
 	std::uint64_t LineMark() { return g_next; }
@@ -79,6 +109,21 @@ namespace swl::selftest
 			}
 		}
 		return false;
+	}
+
+	std::vector<std::string> LinesSince(std::uint64_t mark, const std::string& start)
+	{
+		const bool               gone = g_next > kLines && mark < g_next - kLines;
+		const std::uint64_t      first = gone ? g_next - kLines : mark;
+		std::vector<std::string> out;
+		g_lost += gone ? 1u : 0u;
+		for (std::uint64_t i = first; i < g_next; ++i) {
+			const char* line = g_lines[i % kLines];
+			if (std::strncmp(line, start.c_str(), start.size()) == 0) {
+				out.emplace_back(line);
+			}
+		}
+		return out;
 	}
 
 	const DyingStats& Dying() { return g_dying; }
