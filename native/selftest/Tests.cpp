@@ -20,6 +20,9 @@ namespace swl::selftest
 		constexpr std::uint64_t kSettleFrames = 400;   // a death settles with the clothes job's line, or after this
 		constexpr std::uint64_t kAfterSettle = 30;     // frames waited after the clothes line before reading
 		constexpr std::uint64_t kMaskWait = 300;       // frames a mask change is waited for
+		// The console kill is queued (plan 3.4): it runs at the next drain of the deferred-command queue, in the same or
+		// the next main-loop pass. A body still alive this many frames after the kill line: the kill did not take.
+		constexpr std::uint64_t kKillRunFrames = 120;
 
 		// Bodies handed from one test to the next (T01 -> T02 -> T03).
 		struct Bodies
@@ -58,6 +61,7 @@ namespace swl::selftest
 		{
 			c.mark = LineMark();
 			c.killFrame = c.frame;
+			c.deathFrame = 0;
 			c.life1 = 0;
 			c.wornFrame = 0;
 			c.wornLife = 0;
@@ -65,17 +69,25 @@ namespace swl::selftest
 			void* const living = Fixture(c.body);
 			c.wornBefore = living && WornWith(Snap(living, false), kMask_Body);
 			c.wornPrev = c.wornBefore;
+			c.killQueued = KillQueues();
 			Kill(c.body);
-			void* const actor = Fixture(c.body);  // the kill ran inside the call on the main thread (4.3)
-			c.Step("kill frame=%llu life=%u mask=%s", static_cast<unsigned long long>(c.frame), actor ? LifeOf(actor) : 99u, Hex2(c.mask).c_str());
+			// Queued (the usual case from the frame task): the life state below is still the living one; the death
+			// begins at the next drain of the queue (4.3). SampleDeath notes the first frame it shows.
+			void* const actor = Fixture(c.body);
+			c.Step("kill frame=%llu queued=%d life=%u mask=%s", static_cast<unsigned long long>(c.frame), c.killQueued, actor ? LifeOf(actor) : 99u,
+				Hex2(c.mask).c_str());
 		}
 
 		// One frame after a kill: the facts of 6 ("FACT death"). worn.frame is the first not-worn -> worn change of body
-		// apparel (apparel already worn at the kill is no such change). True once the clothes job wrote its line for the
-		// body, or kSettleFrames passed.
+		// apparel (apparel already worn at the kill is no such change), counted from the kill line like queue.frames.
+		// True once the clothes job wrote its line for the body, or kSettleFrames passed, or the body is still alive
+		// kKillRunFrames after the kill (KillDidNotTake then ends the test INVALID).
 		bool SampleDeath(Ctx& c, void* actor)
 		{
 			const std::uint32_t life = LifeOf(actor);
+			if (c.deathFrame == 0 && IsDeadState(life)) {
+				c.deathFrame = c.frame;
+			}
 			c.life1 += life == 1 ? 1u : 0u;
 			const bool worn = WornWith(Snap(actor, false), kMask_Body) != nullptr;
 			if (!c.flag && worn && !c.wornPrev) {
@@ -84,16 +96,22 @@ namespace swl::selftest
 				c.wornLife = life;
 			}
 			c.wornPrev = worn;
+			if (c.deathFrame == 0 && c.frame - c.killFrame >= kKillRunFrames) {
+				return true;  // the queued kill never ran
+			}
 			return SawLine(c.mark, "clothes " + Id8(c.body) + " ") || c.In() >= kSettleFrames;
 		}
+
+		std::string QueueFrames(const Ctx& c) { return c.deathFrame ? Num(c.deathFrame - c.killFrame) : std::string("none"); }
 
 		void FactDeath(const Ctx& c)
 		{
 			if (c.flag) {
-				Out("FACT death id=%08X life1.frames=%u worn.before=%d worn.frame=%llu worn.life=%u", c.body, c.life1, c.wornBefore,
-					static_cast<unsigned long long>(c.wornFrame), c.wornLife);
+				Out("FACT death id=%08X queued=%d queue.frames=%s life1.frames=%u worn.before=%d worn.frame=%llu worn.life=%u", c.body, c.killQueued,
+					QueueFrames(c).c_str(), c.life1, c.wornBefore, static_cast<unsigned long long>(c.wornFrame), c.wornLife);
 			} else {
-				Out("FACT death id=%08X life1.frames=%u worn.before=%d worn.frame=none worn.life=none", c.body, c.life1, c.wornBefore);
+				Out("FACT death id=%08X queued=%d queue.frames=%s life1.frames=%u worn.before=%d worn.frame=none worn.life=none", c.body, c.killQueued,
+					QueueFrames(c).c_str(), c.life1, c.wornBefore);
 			}
 		}
 
@@ -105,7 +123,7 @@ namespace swl::selftest
 				return false;
 			}
 			FactDeath(c);
-			c.End(Result::Invalid, "kill did not take (life " + Num(life) + ")");
+			c.End(Result::Invalid, "kill did not take (life " + Num(life) + ", queued " + Num(c.killQueued ? 1 : 0) + ")");
 			return true;
 		}
 
@@ -123,7 +141,10 @@ namespace swl::selftest
 		void T00(Ctx& c)
 		{
 			bool all = true;
-			all &= c.Check("main.thread", OnMainThread(), Num(GetCurrentThreadId()), Num(MainThreadGlobal()));
+			// The engine's main thread id (0x5E71700, stored once at startup), not the drain lock owner 0x5F43DC8 that
+			// run 1 compared against (got=1160 want=0). Tick steps only there, so this guards the gate itself.
+			all &= c.Check("main.thread", OnMainThread(), Num(GetCurrentThreadId()), Num(EngineMainThread()));
+			Out("FACT kill.route queued=%d defers=%d drain.owner=%u thread=%u", KillQueues(), KillDefersFlag(), DrainOwner(), GetCurrentThreadId());
 			all &= c.Check("mod.installed", g_flags.installed, g_flags.installed ? "1" : "0", "1");
 			all &= c.Check("table.verified", g_flags.verified, g_flags.verified ? "1" : "0", "1");
 			void* const         player = Player();

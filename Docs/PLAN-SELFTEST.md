@@ -167,7 +167,10 @@ first bytes. Nothing here is written to, except the ST-D probe.
 | reference handle registry pointer | 883285 | 0x5E60380 | `void*` |
 | last-created list: count | 896581 | 0x5EB0D10 | `u32` |
 | last-created list: handles | 896583 | 0x5EB0D18 | `u32*` |
-| main thread id | 923104 | 0x5F43DC8 | `u32` |
+| engine main thread id | 883601 | 0x5E71700 | `u32` (3.4) |
+| engine frame counter | 810311 | 0x58D5870 | `u32` (3.4) |
+| deferred-command drain lock owner | 923104 | 0x5F43DC8 | `u32` (3.4; was misread as the main thread id) |
+| kill defers off the drain | 810305 | 0x58D585E | `u8` (3.4) |
 | player handle | 883592 | 0x5E7171C | `u32` |
 | sell multiplier value | 908999 | 0x5EF7070 | `float` |
 
@@ -229,12 +232,78 @@ Offset added: reference handle `u32` at `+0x24` (**READ** 0x2B7074,
 
 ### 3.4 Thread
 
-- **READ** the kill function 0x18BEAE0 acts at once only when
-  `GetCurrentThreadId()` equals `*0x5F43DC8` (0x18BEC4C to 0x18BEC58);
-  otherwise it queues the kill.
-- Preflight: `Tick` compares its own thread id with that global.
-  Not equal: the run stops with one FAIL row. This also settles that
-  SFSE's task interface runs on the main thread.
+Corrected after self-test run 1 (field): T00 compared the frame task's
+thread with `*0x5F43DC8` and got `got=1160 want=0`. That global is not
+the main thread id.
+
+- **READ** 0x5F43DC8 is the owner-thread word of a write lock (owner
+  `u32` at +0, state `u32` at +4 = 0x5F43DCC, lock 0x22C8D10 stores the
+  owner at 0x22C8DC7). The lock guards the drain of the deferred-command
+  queue `*0x5E71728`: 0x18BD310 (drain all) and 0x18BD1D0 (drain with a
+  time budget) take it (0x18BD322, 0x18BD1ED) and clear the owner when
+  they let go (0x18BD3B7, 0x18BD2B4); those two clears are its only
+  stores. So it is 0 outside a drain and the draining thread's id
+  inside one. Its ~300 readers are all `cmp [0x5F43DC8], GetCurrentThreadId()`:
+  "am I inside the drain? then act now, else queue".
+- **READ** the kill 0x18BEAE0 acts at once (0x18BED27, 0x18BED60) when
+  `byte [0x58D585E] == 0` (0x18BEC3F) or when this thread owns that lock
+  (0x18BEC4C to 0x18BEC58). Else (0x18BEC5E) it allocates a command in
+  the queue it was given (the console kill passes `*0x5E71728`, 4.3):
+  vtable 0x4CB5EE8, run by 0x18CD2B0. 0x58D585E is 1 in the file; its
+  only store (0x594719) puts back the value 0x5937C1 saved. So the
+  console kill made from the frame task is **always queued**; it runs at
+  the next drain: on the main loop's pass 0x1888410 → 0x1885CB0 →
+  0x18BD1D0 (0x1886508), or 0x18BD310 (0x1897178, 0x189B49A, ...).
+- **READ** the engine's main thread id is 0x5E71700 (id 883601): the
+  startup code 0x1898870, called once from 0x188155B (the CRT's
+  WinMain path 0x18814C0), stores `GetCurrentThreadId()` there
+  (0x1898895, its only store), and the same function then runs the main
+  loop 0x189D520 (0x1881564; it loops back at 0x189DEF0). The engine's
+  own getter 0x1877790 returns it once the Main singleton 0x5E71710
+  exists, else 0; the engine compares it at 0x186DFFC, 0x1EDCF16,
+  0x569A56, 0x5B8DE9.
+- **READ** the frame counter 0x58D5870 (id 810311) is incremented once
+  per main-loop pass at 0x1888ACC in 0x1888410, whose only caller is the
+  main loop (0x189D7F6).
+- **READ (sfse_1_16_244.dll, the 0.2.17 loader's DLL, binary only)**
+  SFSE detours the entry of 0x28D7FD0, a deferred-command queue's
+  execute (write lock on the queue, run its commands 0x28D7BD0, then
+  0x28D7F40). Its hook calls the original, then, under its own
+  `std::mutex` (`_Mtx_lock`), runs every permanent task and then the
+  one-shot tasks. It does not look at the queue or the thread. The
+  engine calls 0x28D7FD0 from 16 sites with different queues: from the
+  main loop on the main thread (0x1888504 in 0x1888410, 0x18892DD and
+  0x18892F0 in 0x18891E0) and from functions reached through job
+  dispatch (0x18A2BB0, 0x18A1820 → 0x187F9D0 → 0x1896280 at 0x1896D14,
+  ...). So `AddTaskPermanent`'s "every frame on the main thread" is not
+  what 0.2.17 does: the task runs several times a frame, on the main
+  thread and on other threads, never two at once. Field: probe run 1
+  saw the first call on "Main", probe run 2 on 1236 ("Main" was 1000),
+  self-test run 1 ran T00 on 1160 (the BSJobs range in both probe runs).
+- **Self-test.** `Tick` steps the run only when `GetCurrentThreadId()`
+  equals `*0x5E71700` (non-zero) and `*0x58D5870` differs from the last
+  step: once per engine frame, on the main thread. Other calls are only
+  counted (`FACT frametask calls= main.frames= main.repeat= other=
+  other.threads=` at the run's start and end). An armed run that gets
+  no main-thread call for 600 s stops with `RUN not started`. Self-test
+  frames are engine frames.
+- **Preflight.** T00 `main.thread`: `GetCurrentThreadId()` equals
+  `*0x5E71700` and it is not 0 (fail closed; the gate makes it hold, the
+  check guards the gate). `FACT kill.route queued= defers= drain.owner=
+  thread=` records the kill's route.
+- **Kill.** Queued, the kill is not done when `Console("kill")`
+  returns: the STEP line shows the living state and `queued=1`. Every
+  kill test already polls each frame. `SampleDeath` notes the first
+  frame with a dead life state; a body still alive 120 frames after the
+  kill line settles at once and ends INVALID ("kill did not take (life
+  0, queued 1)"). `FACT death` gains `queued=` and `queue.frames=`
+  (kill line to death start); `worn.frame` still counts from the kill
+  line, `life1.frames` counts engine frames in life state 1.
+- **The mod's own frame counts are calls.** The clothes job's
+  `dying ... life1=<n> frames` and its waits (600, 15, 300), the repair
+  job's tries and the sell perk's 600 count frame-task calls, which are
+  more than frames. `FACT dying` is marked `unit=frametask.calls`; FACT
+  frametask gives the ratio.
 
 ---
 
@@ -273,9 +342,11 @@ meaning. The console line is the route already seen working.
 - `prid <id>`, `kill`. No killer argument, so no crime (**READ**
   0xC218D8: the killer handle stored at `actor+0x29C` is the null one).
 - **READ** the handler ends in 0x18BEAE0 `(*0x5E71728, actor, 0.0, ..)`,
-  which on the main thread runs the kill inside the call (3.4). So the
-  death drop and seat S7 run inside `Tick`, after the mod's jobs of
-  that frame. The clothes job sees the death on the next frame.
+  which from the frame task queues the kill (3.4, corrected after run 1):
+  it runs at the next drain of `*0x5E71728`, in the same or the next
+  main-loop pass, not inside `Tick`. The death drop and seat S7 run in
+  that drain, on the thread that drains. The clothes job sees the death
+  on a later call.
 - This is the route `kill` and `killall` typed by hand take.
 - Not covered: death by weapon damage (ragdoll, longer dying tail).
 
@@ -632,7 +703,7 @@ own check lines between a test's `BEGIN` and `ROW`.
 [selftest] BEGIN T05 hidden.suit frame=<n>
 [selftest] STEP T05 spawn id=FF00xxxx base=0005432B
 [selftest] STEP T05 staged route=<place|av|force> mask=18 frames=<n>
-[selftest] STEP T05 kill frame=<n> life=<n>
+[selftest] STEP T05 kill frame=<n> queued=<0|1> life=<n>
 [selftest] CHECK T05 <name> ok|BAD got=<value> want=<value>
 [selftest] ROW T05 hidden.suit PASS|FAIL|INVALID|SKIP reason="<short text>"
 [selftest] FACT <key> <name>=<value> ...
@@ -647,9 +718,11 @@ own check lines between a test's `BEGIN` and `ROW`.
 `FACT` keys, one line each:
 
 ```
-FACT death id=<id> life1.frames=<n> worn.before=<0|1> worn.frame=<n|none> worn.life=<1|2|none>
+FACT death id=<id> queued=<0|1> queue.frames=<n|none> life1.frames=<n> worn.before=<0|1> worn.frame=<n|none> worn.life=<1|2|none>
+FACT kill.route queued=<0|1> defers=<0|1> drain.owner=<thread id> thread=<thread id>
+FACT frametask calls=<n> main.frames=<n> main.repeat=<n> other=<n> other.threads=<ids|none> main.thread=<id>
 FACT loot.order cache=<hex> ... literal=07 0E 1C 18 18 held=<0|1>
-FACT dying n=<count> min=<n> max=<n>
+FACT dying n=<count> min=<n> max=<n> open=<n> unit=frametask.calls
 FACT unconscious life=<n>
 FACT bleedout life=<n>
 FACT resurrect suits.before=<n> suits.after=<n> clothes.before=<n> clothes.after=<n>
@@ -669,9 +742,11 @@ digits, as in the mod's own lines.
 ## 10. Traps
 
 - **Main thread only.** Every self-test call runs in `Tick`, which the
-  frame task calls. The log tap and the strip tap are main-thread
-  callers too (`log::Line` and the clothes job). The ST-D probe is the
-  one piece on other threads: ring push only, no log, no allocation.
+  frame task calls, and `Tick` steps only on the engine's main thread
+  (3.4). The frame task itself, and with it the mod's jobs, the log tap
+  and the strip tap, also runs on other threads (SFSE 0.2.17, 3.4),
+  never two calls at once (SFSE's task mutex). The ST-D probe is the
+  one piece outside the frame task: ring push only, no log, no allocation.
 - **Do not disturb the mod's jobs.** `Tick` runs after them. It never
   calls `StripHidden`, the clothes job or the repair job. It never
   writes a mask cache. It reads with the same helpers the mod uses.
@@ -681,9 +756,9 @@ digits, as in the mod's own lines.
   through the AI process), mask stores after an unequip, and the
   clothes job's own retry (up to 300 frames). Every step polls with a
   timeout; a timeout during staging is INVALID, after staging FAIL.
-- **Kill inside `Tick`** runs S7 and S5 re-entrantly under the frame
-  task. Both only push to rings. SFSE holds its task mutex around the
-  task (recursive, same thread).
+- **The kill is queued** (3.4): S7 and S5 run in the queue's drain,
+  not inside `Tick`. Both only push to rings. Never assume the body is
+  dead when `Console("kill")` returns.
 - **Printf.** Pass the console line as an argument of `"%s"`.
 - **Hostile fixtures.** Combat and detection are off for the run; god
   mode on. Without that the player dies unattended.

@@ -249,6 +249,50 @@ static void TestSeats(const char* exePath, const char* libPath)
 			"quick loot sends reason 0x2A at request + 0x20 (0x147D38C) through vfunc +0x458; the take calls Actor::RemoveItem 0x19480B0 (S9)");
 		Check(selftest::kStSeats[selftest::kSt_LootableCount].rva == kSeats[kSeat_S1].rva && selftest::kStSeats[selftest::kSt_IsItemShownInUI].rva == kRanges[kRange_ShownInUI].rva,
 			"self-test LootableCount and IsItemShownInUI are the functions the mod's seat S1 and its range live in");
+
+		// Plan 3.4 (self-test run 1): the engine's main thread id, the frame counter and the kill's two tests name the
+		// globals of the table, read at the instruction. rip-relative target: site + length + rel32 at site + at.
+		const auto ripAt = [&](std::uint32_t site, std::uint32_t at, std::uint32_t length) {
+			std::int32_t rel = 0;
+			if (site + length <= imageSize) {
+				std::memcpy(&rel, image.data() + site + at, 4);
+			}
+			return static_cast<std::uint32_t>(static_cast<std::int64_t>(site) + length + rel);
+		};
+		const auto stRva = [&](selftest::StIndex i) { return selftest::kStSeats[i].rva; };
+		const auto direct = [&](std::uint32_t site, std::uint32_t target) {
+			return site + 5 <= imageSize && image[site] == 0xE8 && ripAt(site, 1, 5) == target;
+		};
+		const std::uint32_t mainId = stRva(selftest::kSt_EngineMainThread), drainOwner = stRva(selftest::kSt_DrainOwner);
+		Check(ripAt(0x18BEC3F, 2, 7) == stRva(selftest::kSt_KillDefers) && image[0x18BEC45] == 0 && ripAt(0x18BEC52, 2, 6) == drainOwner &&
+		          ripAt(0x18BEC4C, 2, 6) == ripAt(0x1898895, 2, 6),
+			"self-test: the kill tests [0x58D585E] and then GetCurrentThreadId() against the drain lock owner 0x5F43DC8 (same import as the startup store)");
+		Check(ripAt(0x189889B, 2, 6) == mainId && ripAt(0x1877799, 3, 7) == mainId && direct(0x188155B, 0x1898870) && direct(0x1881564, 0x189D520) &&
+		          image[0x189DEF0] == 0xE9 && ripAt(0x189DEF0, 1, 5) == 0x189D580,
+			"self-test: startup (0x188155B) stores GetCurrentThreadId() to 0x5E71700, then the same thread runs the main loop 0x189D520 (loops back at 0x189DEF0)");
+		Check(ripAt(0x1888ACC, 2, 6) == stRva(selftest::kSt_EngineFrame) && direct(0x189D7F6, 0x1888410),
+			"self-test: the main loop's pass 0x1888410 (0x189D7F6) increments the frame counter 0x58D5870");
+		Check(ripAt(0x18BD322, 3, 7) == drainOwner && direct(0x18BD32E, 0x22C8D10) && image[0x22C8DC7] == 0x89 && image[0x22C8DC8] == 0x2E &&
+		          ripAt(0x18BD3B7, 2, 10) == drainOwner,
+			"self-test: the drain 0x18BD310 write-locks 0x5F43DC8 (owner stored at 0x22C8DC7) and clears the owner at 0x18BD3B7");
+		{
+			// Every rip-relative store to the two thread ids in .text (0x1000 to 0x3A3F96C): mov [rip], r32 and mov [rip], imm32.
+			std::uint32_t mainStores = 0, ownerStores = 0;
+			for (std::uint32_t at = 0x1000; at + 10 < 0x3A3F96C && at + 10 < imageSize; ++at) {
+				std::uint32_t target = 0;
+				if (image[at] == 0x89 && (image[at + 1] & 0xC7) == 0x05) {
+					target = ripAt(at, 2, 6);
+				} else if (image[at] == 0xC7 && image[at + 1] == 0x05) {
+					target = ripAt(at, 2, 10);
+				} else {
+					continue;
+				}
+				mainStores += target == mainId ? 1u : 0u;
+				ownerStores += target == drainOwner ? 1u : 0u;
+			}
+			Check(mainStores == 1 && ownerStores == 2,
+				"self-test: 0x5E71700 has one store in .text (startup, 0x189889B); 0x5F43DC8 only the two drains' owner clears (0x18BD2B4, 0x18BD3B7)");
+		}
 	}
 
 	// Kinds must match what Main.cpp assumes about the order.

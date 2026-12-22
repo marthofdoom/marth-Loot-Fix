@@ -1,5 +1,6 @@
 #pragma once
-// Shared by the self-test's own files only (Docs/PLAN-SELFTEST.md). Main thread only, everything.
+// Shared by the self-test's own files only (Docs/PLAN-SELFTEST.md). Main thread only, everything: Tick acts only on the
+// engine's main thread (plan 3.4); SFSE also calls the frame task on other threads, where Tick only counts the call.
 #ifndef LOOTFIX_DEV_SELFTEST
 #error "SelfTest_internal.h belongs to the dev build only"
 #endif
@@ -31,8 +32,16 @@ namespace swl::selftest
 	// it; PickLastRef reads it). A console line that fails before PlaceAtMe runs leaves the old list in place.
 	std::vector<std::uint32_t> LastCreated();
 
-	bool          OnMainThread();         // GetCurrentThreadId() == the main thread global (3.4)
-	std::uint32_t MainThreadGlobal();
+	// The engine's main thread: the id the startup code stores once (0x1898895) on the thread that then runs the main
+	// loop (0x189D520), 0x5E71700. Not 0x5F43DC8 (the drain lock's owner, 0 outside a drain). Plan 3.4.
+	bool          OnMainThread();         // that id is set and GetCurrentThreadId() equals it
+	std::uint32_t EngineMainThread();
+	std::uint32_t EngineFrame();          // the main loop's frame counter (0x58D5870)
+	// The kill function would queue a kill made now (0x18BEC3F): [0x58D585E] != 0 and this thread does not own the
+	// deferred-command drain lock. Queued, it runs at the next drain of *0x5E71728 (0x18BD1D0 or 0x18BD310).
+	bool          KillQueues();
+	std::uint32_t DrainOwner();
+	bool          KillDefersFlag();
 	std::uint32_t PlayerHandleGlobal();
 	void*         Player();               // the PlayerCharacter, or null
 	bool          PlayerInWorld();        // a process and a parent cell, as SellPerk.cpp tests it
@@ -181,6 +190,8 @@ namespace swl::selftest
 		std::uint64_t wornFrame = 0;
 		std::uint32_t wornLife = 0;
 		std::uint64_t killFrame = 0;
+		std::uint64_t deathFrame = 0;      // first frame after the kill with a dead life state (1, 2, 5); 0 not yet
+		bool          killQueued = false;  // the kill function would queue the kill when it was made (plan 3.4)
 		bool          wornBefore = false;  // body apparel worn just before the kill
 		bool          wornPrev = false;    // body apparel worn at the last sample
 		std::uint64_t lost = 0;            // LostLines() when the test began

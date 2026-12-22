@@ -32,7 +32,10 @@ namespace swl::selftest
 			void* const*          refRegistry = nullptr;
 			const std::uint32_t*  lastCount = nullptr;
 			std::uint32_t* const* lastHandles = nullptr;
-			const std::uint32_t*  mainThread = nullptr;
+			const std::uint32_t*  mainThread = nullptr;   // the engine's main thread id (0x5E71700)
+			const std::uint32_t*  engineFrame = nullptr;  // the main loop's frame counter (0x58D5870)
+			const std::uint32_t*  drainOwner = nullptr;   // owner of the deferred-command drain lock (0x5F43DC8)
+			const std::uint8_t*   killDefers = nullptr;   // 0x58D585E
 			const std::uint32_t*  playerHandle = nullptr;
 		};
 		Calls g_calls;
@@ -105,7 +108,10 @@ namespace swl::selftest
 		g_calls.refRegistry = reinterpret_cast<void* const*>(at(kSt_RefHandleRegistry));
 		g_calls.lastCount = reinterpret_cast<const std::uint32_t*>(at(kSt_LastCreatedCount));
 		g_calls.lastHandles = reinterpret_cast<std::uint32_t* const*>(at(kSt_LastCreatedHandles));
-		g_calls.mainThread = reinterpret_cast<const std::uint32_t*>(at(kSt_MainThreadId));
+		g_calls.mainThread = reinterpret_cast<const std::uint32_t*>(at(kSt_EngineMainThread));
+		g_calls.engineFrame = reinterpret_cast<const std::uint32_t*>(at(kSt_EngineFrame));
+		g_calls.drainOwner = reinterpret_cast<const std::uint32_t*>(at(kSt_DrainOwner));
+		g_calls.killDefers = reinterpret_cast<const std::uint8_t*>(at(kSt_KillDefers));
 		g_calls.playerHandle = reinterpret_cast<const std::uint32_t*>(at(kSt_PlayerHandle));
 	}
 
@@ -153,8 +159,16 @@ namespace swl::selftest
 		return list;
 	}
 
-	bool          OnMainThread() { return GetCurrentThreadId() == *g_calls.mainThread; }
-	std::uint32_t MainThreadGlobal() { return *g_calls.mainThread; }
+	bool OnMainThread()
+	{
+		const std::uint32_t main = *g_calls.mainThread;
+		return main != 0 && GetCurrentThreadId() == main;
+	}
+	std::uint32_t EngineMainThread() { return *g_calls.mainThread; }
+	std::uint32_t EngineFrame() { return *g_calls.engineFrame; }
+	bool          KillQueues() { return *g_calls.killDefers != 0 && *g_calls.drainOwner != GetCurrentThreadId(); }
+	std::uint32_t DrainOwner() { return *g_calls.drainOwner; }
+	bool          KillDefersFlag() { return *g_calls.killDefers != 0; }
 	std::uint32_t PlayerHandleGlobal() { return *g_calls.playerHandle; }
 	void*         Player() { return g_refs.player ? *g_refs.player : nullptr; }
 

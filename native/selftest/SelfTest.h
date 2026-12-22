@@ -26,10 +26,12 @@ namespace swl::selftest
 	// After the plugin's PostDataLoad work: arms the run when the mod is installed.
 	void OnDataLoaded(bool installed);
 
-	// The plugin's frame task, after its own jobs. Main thread.
+	// The plugin's frame task, after its own jobs. SFSE calls it on the main thread and on other threads too (plan
+	// 3.4): it steps the run only on the engine's main thread, once per engine frame, and only counts the other calls.
 	void Tick();
 
-	// log::Line, with the line's text after the time stamp. Main thread.
+	// log::Line, with the line's text after the time stamp. After load the mod logs only from its frame task (events,
+	// jobs), so this runs inside an SFSE task call: on any thread SFSE calls it on, never two at once (plan 3.4).
 	void OnLogLine(const char* text, int length);
 
 	// log::Line dropped a line (the log is past its size cap). Counts only.
