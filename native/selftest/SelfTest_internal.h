@@ -1,7 +1,7 @@
 #pragma once
 // Shared by the self-test's own files only (Docs/PLAN-SELFTEST.md). Main thread only, everything: Tick runs from the
 // plugin's frame seat S10 on the engine's main thread (Docs/PLAN-THREADING.md 4.5). Only OnTaskCall (Runner.cpp) runs
-// on other threads, and it only counts.
+// on other threads, and there it only counts (on the main thread, with no Tick for 30 s, it writes the STALL line).
 #ifndef LOOTFIX_DEV_SELFTEST
 #error "SelfTest_internal.h belongs to the dev build only"
 #endif

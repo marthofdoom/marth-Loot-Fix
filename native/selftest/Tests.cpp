@@ -2223,7 +2223,9 @@ namespace swl::selftest
 		// the same Tick, waits for the load (N alive again, the player in the world 120 frames in a row), watches 600
 		// frames and checks. The run survives the load: this DLL's state is in memory; fixtures are found again by id
 		// (OBSERVED, game run 1: dynamic references keep their ids across a load); nothing is selected (lines carry the
-		// reference). The save's files are deleted once the load is done (and at Finish). INFERRED (plan 2.2): tgm, tcai
+		// reference). The save's files are deleted at Finish, after T16, not here (fix round "run 7: hang after coc": run 7 deleted
+		// them here and the next test's second coc never finished its loading screen; run 6 deleted nothing and passed.
+		// INFERRED, not READ: whether the engine reads the loaded save again on a cell's return). INFERRED (plan 2.2): tgm, tcai
 		// and tdetect are session state, not saved, and stay as they were across the load.
 		struct SaveLoad
 		{
@@ -2333,7 +2335,6 @@ namespace swl::selftest
 					const bool ok = actor && LifeOf(actor) == 0 && PlayerInWorld();
 					c.inRow = ok ? c.inRow + 1 : 0;
 					if (c.inRow >= kInWorldFrames) {
-						DeleteRunSave("after the load");
 						c.To(4);
 					} else if (SecondsSince(g_sl.since) >= kLoadSeconds) {
 						c.End(Result::Invalid, std::string("load: ") + (actor ? "the marker is not alive (life " + Num(LifeOf(actor)) + ")" : "the marker does not resolve") +

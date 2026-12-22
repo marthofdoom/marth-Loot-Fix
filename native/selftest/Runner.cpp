@@ -2,6 +2,7 @@
 #include "SelfTest_internal.h"
 
 #include "Engine.h"
+#include "LoadWatch.h"
 #include "Patch.h"
 #include "Version.h"
 
@@ -169,6 +170,39 @@ namespace swl::selftest
 		std::uint64_t     g_gapMs = 0;
 		bool              g_saveMade = false;
 		bool              g_saveDeleted = false;  // DeleteRunSave deleted at least one of its files
+
+		// Fix round "run 7: hang after coc". Run 7 went silent for 14 minutes after T16's second coc while the game kept
+		// presenting frames: no Tick ran (T16's 180 s travel timeout and the 600 s watchdog both need one). The main
+		// loop runs another pass instead of 0x1888410 while Main+0x458 is set (0x189D7A9 -> 0x18891E0, READ): that pass
+		// runs the command queue (0x18892DD, 0x18892F0) but not the seat's call site 0x1888504, so S10 does not run there
+		// and the SFSE task does. So: a WAIT line from Tick every kBeatSeconds while the run is active (a runner that
+		// steps but waits), and a STALL line from the dev task on the engine's main thread when no Tick ran for
+		// kStallSeconds (the seat not stepping; the task's counts tell the seat's own call from the other pass).
+		constexpr std::uint64_t kBeatSeconds = 30;
+		constexpr std::uint64_t kStallSeconds = 30;
+		Clock::time_point       g_lastBeat;
+		Clock::time_point       g_testSince;  // Begin
+		Clock::time_point       g_lastStall;
+		bool                    g_haveStall = false;
+		std::uint32_t           g_stalls = 0;  // STALL lines since the last Tick
+		// At the last Tick: the seat's gate counts and the task's main-thread counts, for the STALL line's deltas.
+		std::uint64_t g_tickGateCalls = 0, g_tickGateSame = 0, g_tickTaskMain = 0, g_tickTaskAtSeat = 0, g_tickTaskAway = 0;
+
+		const char* StateName(State s)
+		{
+			switch (s) {
+			case State::Off: return "off";
+			case State::Armed: return "armed";
+			case State::Running: return "running";
+			case State::Cleaning: return "cleaning";
+			case State::Travel: return "soak.travel";
+			case State::Settle: return "soak.settle";
+			case State::Scene: return "soak.scene";
+			case State::FightCleanup: return "soak.fightcleanup";
+			case State::Done: return "done";
+			}
+			return "?";
+		}
 
 		// OnGameMessage (any thread): SFSE's save and load messages.
 		std::atomic<std::uint64_t> g_saves{ 0 }, g_preLoads{ 0 }, g_loads{ 0 };
@@ -414,6 +448,7 @@ namespace swl::selftest
 			g_ctx.frame = g_frame;
 			g_ctx.phaseFrame = g_frame;
 			g_ctx.lost = LostLines();
+			g_testSince = Clock::now();
 			Out("BEGIN %s %s frame=%llu", t.id, t.name, static_cast<unsigned long long>(g_frame));
 		}
 
@@ -425,7 +460,7 @@ namespace swl::selftest
 				AddRow(g_plan[i]->id, g_plan[i]->name, Result::Invalid, restReason);
 			}
 			if (g_saveMade) {
-				DeleteRunSave("finish");  // a guard: T15 deletes it after its load
+				DeleteRunSave("finish");  // the only delete: not in T15 any more (fix round "run 7: hang after coc")
 			}
 			for (const std::string& id : g_notBuilt) {
 				AddRow(id.c_str(), "(not built)", Result::Skip, id == "T17" ? "not built: the sell price was dropped from v1" :
@@ -963,6 +998,38 @@ namespace swl::selftest
 			g_task.lastFrame.store(frame, std::memory_order_relaxed);
 			(g_inSeat.load(std::memory_order_relaxed) ? g_task.atSeat : g_task.away).fetch_add(1, std::memory_order_relaxed);
 		}
+		// Fix round "run 7: hang after coc": the engine's main thread, and no Tick for kStallSeconds, so Tick is not on
+		// the stack (it would have stamped g_lastTick) and the log is this thread's alone (log::Line is single-threaded:
+		// every other line after load comes from this thread too).
+		if (g_state == State::Off || g_state == State::Done || g_state == State::Armed || !g_haveTick) {
+			return;
+		}
+		const Clock::time_point now = Clock::now();
+		if (now - g_lastTick < std::chrono::seconds(kStallSeconds) || (g_haveStall && now - g_lastStall < std::chrono::seconds(kStallSeconds))) {
+			return;
+		}
+		g_haveStall = true;
+		g_lastStall = now;
+		++g_stalls;
+		std::uint32_t requests = 0;
+		std::uint64_t opStart = 0;
+		const void* const manager = engine::g.saveLoadManager ? *engine::g.saveLoadManager : nullptr;
+		if (manager) {
+			requests = *reinterpret_cast<const volatile std::uint32_t*>(static_cast<const std::uint8_t*>(manager) + kSaveLoad_Requests);
+			opStart = *reinterpret_cast<const volatile std::uint64_t*>(static_cast<const std::uint8_t*>(manager) + kSaveLoad_OpStart);
+		}
+		const std::uint64_t gateCalls = g_gate ? g_gate->Calls() - g_tickGateCalls : 0;
+		const std::uint64_t gateSame = g_gate ? g_gate->SameFrames() - g_tickGateSame : 0;
+		const bool          running = g_state == State::Running && g_index < g_plan.size();
+		Out("STALL no runner step for %llu s (state=%s test=%s phase=%u); engine frame %u, last step at %u; since then: "
+		    "seat calls %llu (same frame %llu), main-thread task calls %llu, new frames at the seat %llu, elsewhere %llu; "
+		    "save/load requests %04X start %llu",
+			static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::seconds>(now - g_lastTick).count()), StateName(g_state),
+			running ? g_ctx.id : "-", running ? g_ctx.phase : 0u, frame, g_lastEngineFrame, static_cast<unsigned long long>(gateCalls),
+			static_cast<unsigned long long>(gateSame), static_cast<unsigned long long>(g_task.main.load(std::memory_order_relaxed) - g_tickTaskMain),
+			static_cast<unsigned long long>(g_task.atSeat.load(std::memory_order_relaxed) - g_tickTaskAtSeat),
+			static_cast<unsigned long long>(g_task.away.load(std::memory_order_relaxed) - g_tickTaskAway), requests,
+			static_cast<unsigned long long>(opStart));
 	}
 
 	void InSeatOriginal(bool inside) { g_inSeat.store(inside, std::memory_order_relaxed); }
@@ -1064,6 +1131,28 @@ namespace swl::selftest
 			g_gapMs = g_haveTick ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastTick).count()) : 0;
 			g_lastTick = now;
 			g_haveTick = true;
+			if (g_stalls != 0) {
+				Out("STALL over: the runner steps again after %llu ms (%u STALL lines)", static_cast<unsigned long long>(g_gapMs), g_stalls);
+				g_stalls = 0;
+			}
+			g_tickGateCalls = gate.Calls();
+			g_tickGateSame = gate.SameFrames();
+			g_tickTaskMain = g_task.main.load(std::memory_order_relaxed);
+			g_tickTaskAtSeat = g_task.atSeat.load(std::memory_order_relaxed);
+			g_tickTaskAway = g_task.away.load(std::memory_order_relaxed);
+			// The heartbeat: a run that steps but waits says so every kBeatSeconds.
+			if (g_state == State::Armed || g_lastBeat == Clock::time_point{}) {
+				g_lastBeat = now;  // from the start of the run on; Armed may wait for the player as long as it takes
+			} else if (now - g_lastBeat >= std::chrono::seconds(kBeatSeconds)) {
+				g_lastBeat = now;
+				if (g_state == State::Running && g_index < g_plan.size()) {
+					Out("WAIT %s phase=%u for %llu frames, %llu s in the test, %llu s in the run", g_ctx.id, g_ctx.phase,
+						static_cast<unsigned long long>(g_frame - g_ctx.phaseFrame), static_cast<unsigned long long>(SecondsSince(g_testSince)),
+						static_cast<unsigned long long>(Seconds()));
+				} else {
+					Out("WAIT state=%s, %llu s in the run", StateName(g_state), static_cast<unsigned long long>(Seconds()));
+				}
+			}
 		}
 		switch (g_state) {
 		case State::Armed:
@@ -1106,6 +1195,7 @@ namespace swl::selftest
 		Sweep();
 		if (Seconds() >= kWatchdogSeconds) {
 			const TestDef& t = *g_plan[g_index];
+			Out("WAIT timeout %s phase=%u: the run's watchdog (%llu s)", t.id, g_ctx.phase, static_cast<unsigned long long>(kWatchdogSeconds));
 			AddRow(t.id, t.name, Result::Invalid, "watchdog: 10 minutes");
 			++g_index;
 			Finish("not run: watchdog");

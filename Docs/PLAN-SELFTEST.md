@@ -671,11 +671,12 @@ says nothing about the mod), SKIP (input missing, for example no ESM).
   the player in turn (`cache`, `player.got`, `s9.line` per take); at the end `nothing.worn`, `cache.18`.
 - **T15 save.load**: snapshot every dead fixture body still in the cell; spawn N (alive, the marker), ready; `save
   lootfix_selftest`; wait for PostSaveGame (60 s); `load lootfix_selftest`; the load is seen by the PostLoadGame message,
-  a Tick gap of 1 s or more, or the marker alive again after the kill sent in the same Tick as the `load` line (plan 4.10) (run 6: SFSE 0.2.21 sends neither PostSaveGame nor PostLoadGame, READ, so the gap and the revive are what see it; since fix round "run 6: load detection" T15 also checks `load.cleared`: a `load: cleared` line after the load command; the save's files are deleted in the folder the game saves to, My Games + sLocalSavePath, which MO2 makes `__MO_Saves\`, and in Documents\My Games\Starfield\Saves, with a WARN for the rig when none is found) (**INFERRED**, the run's toggles and
+  a Tick gap of 1 s or more, or the marker alive again after the kill sent in the same Tick as the `load` line (plan 4.10) (run 6: SFSE 0.2.21 sends neither PostSaveGame nor PostLoadGame, READ, so the gap and the revive are what see it; since fix round "run 6: load detection" T15 also checks `load.cleared`: a `load: cleared` line after the load command; the save's files are deleted (at Finish) in the folder the game saves to, My Games + sLocalSavePath, which MO2 makes `__MO_Saves\`, and in Documents\My Games\Starfield\Saves, with a WARN for the rig when none is found) (**INFERRED**, the run's toggles and
   state survive the load: the DLL is not reloaded, plan 2.2); then 120 frames in the world and 600 frames of watching.
   Checks `marker.alive`, `marker.inventory`, `marker.no.strip`, `marker.no.clothes.added`, and per body `resolves`,
-  `inventory`, `cache`, `no.repair`. Fixtures are re-found by id after the load. The save (`.sfs`, `.sfse`) is deleted
-  once the load is through, and again at the run's end if the run made it and it may still be there.
+  `inventory`, `cache`, `no.repair`. Fixtures are re-found by id after the load. The save (`.sfs`, `.sfs.bak`, `.sfse`) is
+  deleted at the run's end only (Finish), not after the load: run 7 deleted it right after the load and T16's second
+  coc never left its loading screen (fix round "run 7: hang after coc"; cause not READ).
 - **T16 cell.return**: snapshot the dead bodies; `coc <sAwayCell>` (default `CityNewAtlantisLodgeInt`), 300 frames in
   the world; `coc <sHomeCell>` (default `QASmoke`), 300 frames, then 600 frames of watching. Per body: `resolves`,
   `inventory` (forms, totals and worn flags), `cache` when the body has a process. Reported, not graded: `repair` lines,

@@ -33,7 +33,9 @@ namespace swl::selftest
 	void Tick(const FrameGate& gate);
 
 	// The dev build's SFSE permanent task (Main.cpp, dev only). SFSE calls it after every run of a command queue, on
-	// any thread, under its task mutex. Counts only, with atomics: no log line, no engine call, no step.
+	// any thread, under its task mutex. Counts, with atomics; no engine call, no step. One log line only: on the
+	// engine's main thread, while a run is active and no Tick ran for 30 s, a STALL line every 30 s (fix round "run 7:
+	// hang after coc"; the main loop's other pass 0x18891E0 runs the queue but not S10).
 	void OnTaskCall();
 
 	// The frame seat, around its call of the original 0x28D7FD0 (main thread): lets OnTaskCall tell a task call made

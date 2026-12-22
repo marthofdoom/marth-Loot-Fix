@@ -517,8 +517,8 @@ namespace
 
 #ifdef LOOTFIX_DEV_SELFTEST
 	// Dev build only: an SFSE permanent task that only counts, with atomics, for FACT frameseat (Docs/PLAN-THREADING.md
-	// 4.5). SFSE runs it on any thread that runs a command queue, under its task mutex: no log line, no engine call, no
-	// step of the run.
+	// 4.5). SFSE runs it on any thread that runs a command queue, under its task mutex: no engine call, no step of the
+	// run; its one log line is the STALL line, on the engine's main thread only (selftest::OnTaskCall).
 	struct CountTask final : SFSETaskInterface::ITaskDelegate
 	{
 		void Run() override { selftest::OnTaskCall(); }
