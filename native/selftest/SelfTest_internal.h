@@ -212,6 +212,8 @@ namespace swl::selftest
 		std::uint32_t destination = 0;  // form id, 0 = none
 		std::uint32_t caller = 0;       // return address as an image RVA (0: outside the image)
 	};
+	// The clothes tap: the clothes form the clothes job last named for a body (its added=, kept= or watch line).
+	bool                    ClothesGivenOf(std::uint32_t actor, std::uint32_t& form);
 	std::uint64_t           RemoveTapMark();
 	bool                    RemoveTapComplete();  // no note was dropped since load
 	std::vector<RemoveNote> RemoveTapSince(std::uint64_t mark, std::uint32_t actor);

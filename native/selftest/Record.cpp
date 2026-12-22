@@ -48,6 +48,53 @@ namespace swl::selftest
 		RemoveSlot                 g_removes[kRemoveNotes];
 		std::atomic<std::uint64_t> g_removeNext{ 0 };
 
+		// The clothes tap: the clothes the job settled on per body ("clothes <id> added=<form>", "kept=<form>", or the
+		// watch's "after 3D: ... form=<form>"), the last line winning. Fixed table, never reset; past kGiven bodies a
+		// note is counted as a lost line.
+		struct Given
+		{
+			std::uint32_t actor;
+			std::uint32_t form;
+		};
+		constexpr std::size_t kGiven = 1024;
+		Given                 g_given[kGiven];
+		std::size_t           g_givenCount = 0;
+
+		void NoteClothes(const char* line)
+		{
+			char*               end = nullptr;
+			const char* const   id = line + 8;  // "clothes "
+			const unsigned long actor = std::strtoul(id, &end, 16);
+			if (end != id + 8 || *end != ' ') {
+				return;
+			}
+			const char* at = nullptr;
+			if (std::strncmp(end + 1, "added=", 6) == 0) {
+				at = end + 7;
+			} else if (std::strncmp(end + 1, "kept=", 5) == 0) {
+				at = end + 6;
+			} else if (std::strncmp(end + 1, "after 3D:", 9) == 0) {
+				at = std::strstr(end, " form=");
+				at = at ? at + 6 : nullptr;
+			}
+			char*               formEnd = nullptr;
+			const unsigned long form = at ? std::strtoul(at, &formEnd, 16) : 0;
+			if (!at || formEnd != at + 8 || form == 0) {
+				return;
+			}
+			for (std::size_t i = 0; i < g_givenCount; ++i) {
+				if (g_given[i].actor == actor) {
+					g_given[i].form = static_cast<std::uint32_t>(form);
+					return;
+				}
+			}
+			if (g_givenCount == kGiven) {
+				++g_lost;
+				return;
+			}
+			g_given[g_givenCount++] = { static_cast<std::uint32_t>(actor), static_cast<std::uint32_t>(form) };
+		}
+
 		void NoteDying(const char* line)
 		{
 			// "dying <8 hex> life1=<n> frames" (Clothes.cpp)
@@ -80,6 +127,8 @@ namespace swl::selftest
 		++g_next;
 		if (std::strncmp(slot, "dying ", 6) == 0) {
 			NoteDying(slot);
+		} else if (std::strncmp(slot, "clothes ", 8) == 0) {
+			NoteClothes(slot);
 		}
 	}
 
@@ -146,6 +195,17 @@ namespace swl::selftest
 			}
 		}
 		return out;
+	}
+
+	bool ClothesGivenOf(std::uint32_t actor, std::uint32_t& form)
+	{
+		for (std::size_t i = 0; i < g_givenCount; ++i) {
+			if (g_given[i].actor == actor) {
+				form = g_given[i].form;
+				return true;
+			}
+		}
+		return false;
 	}
 
 	std::uint64_t LostLines() { return g_lost; }

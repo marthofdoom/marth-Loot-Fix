@@ -38,6 +38,10 @@ target_include_directories(marthLootFix SYSTEM PRIVATE third_party/sfse)
 target_compile_definitions(marthLootFix PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(marthLootFix PRIVATE ${LOOTFIX_WARNINGS})
 target_link_libraries(marthLootFix PRIVATE shell32 ole32)
+# Reproducible DLL: the same sources give the same bytes. Without /Brepro the linker writes the link time into the PE
+# header and the debug directory (the only bytes that differed between two links of the same objects).
+target_compile_options(marthLootFix PRIVATE /Brepro)
+target_link_options(marthLootFix PRIVATE /Brepro)
 if(LOOTFIX_DEV_SELFTEST)
 	target_sources(marthLootFix PRIVATE
 		selftest/EngineCalls.cpp

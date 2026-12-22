@@ -1,5 +1,6 @@
 #include "Clothes.h"
 
+#include "ClothesWatch.h"
 #include "Eligible.h"
 #include "Engine.h"
 #include "Game.h"
@@ -130,6 +131,10 @@ namespace swl::clothes
 			bool          sawDying = false;  // a step has read life state 1 (fix round 6: the "job ended while dying" line needs it)
 			bool          stripped = false;  // the strip decision is made (it ran, or there was nothing to strip)
 			bool          added = false;
+			bool          undrawn = false;   // no mask cached at the strip decision: no 3D yet (fix round "clothes after
+			                                 // the outfit reset": the engine resets the outfit when the 3D comes)
+			bool          watching = false;  // the clothes are settled; the job now watches the first 3D (ClothesWatch.h)
+			Watch         watch;
 		};
 
 		constexpr std::uint32_t kDyingWait = 600;   // frames a body still dying (life 1) with no mask known is waited for
@@ -231,6 +236,8 @@ namespace swl::clothes
 				return true;
 			}
 			if (scan.clothesWorn) {
+				job.form = FormId(scan.ownClothes);  // for the watch of a body with no 3D yet
+				job.added = false;
 				lock.Unlock();
 				if (logChecks) {
 					log::Line("clothes %08X kept=%08X (worn)", job.id, FormId(scan.ownClothes));
@@ -277,6 +284,55 @@ namespace swl::clothes
 			return false;
 		}
 
+		// A mask is cached: the body's 3D has been built (only writers with 3D, or the repair job when the mask function
+		// gives non-zero, which it does only with 3D, fill it; 0x18E56CD).
+		bool Drawn(void* actor)
+		{
+			const std::uint32_t* const cache = game::MaskCache(actor);
+			return cache && game::ReadMask(cache) != 0;
+		}
+
+		// The clothes phase is over. A body that had no 3D at the strip decision and has clothes is watched until its
+		// first 3D and the engine's outfit reset that comes with it are past (fix round "clothes after the outfit reset").
+		bool EndOrWatch(Job& job)
+		{
+			if (!job.undrawn || job.form == 0) {
+				return true;
+			}
+			job.watching = true;
+			return false;
+		}
+
+		// One frame of the watch (ClothesWatch.h). Returns true when the job is finished.
+		bool StepWatch(void* actor, Job& job)
+		{
+			const bool    drawn = Drawn(actor);
+			bool          worn = false;
+			bool          carried = false;
+			std::uint32_t form = job.form;
+			if (job.watch.drawn || drawn) {  // before the first 3D the inventory is not looked at (WatchStep waits)
+				engine::InventoryLock lock(actor);
+				void* const           list = game::Ptr(actor, game::kRefr_Inventory);
+				const Scan            scan = list ? ScanList(list) : Scan{};
+				worn = scan.clothesWorn;
+				carried = scan.ownClothes != nullptr;
+				form = scan.ownClothes ? game::FormId(scan.ownClothes) : form;
+			}
+			const WatchAct act = WatchStep(job.watch, drawn, worn, carried);
+			if (act == WatchAct::Wait) {
+				return false;
+			}
+			if (act == WatchAct::Equip) {
+				EquipCarried(actor);  // what is carried, never a second set
+				return false;
+			}
+			if (g_settings.logChecks) {
+				log::Line("clothes %08X after 3D: %s form=%08X re-equips=%u frames=%u", job.id, WatchActName(act), form, job.watch.equips,
+				          job.watch.frames);
+			}
+			return true;
+		}
+
 		// One frame of one job. Returns true when the job is finished.
 		bool Step(Job& job)
 		{
@@ -298,6 +354,9 @@ namespace swl::clothes
 					// For the self-test: how long the dying tail (life state 1) lasted after the death was queued.
 					log::Line("dying %08X life1=%u frames", job.id, job.tries - 1);
 				}
+			}
+			if (job.watching) {
+				return StepWatch(actor, job);
 			}
 
 			if (!job.stripped) {
@@ -332,18 +391,19 @@ namespace swl::clothes
 				}
 				job.stripped = true;
 				job.stripTry = job.tries;
+				job.undrawn = !Drawn(actor);
 			}
 			if (!g_settings.giveClothes) {
 				return true;
 			}
 
 			if (job.form == 0 && Decide(actor, job)) {
-				return true;
+				return EndOrWatch(job);
 			}
 			const bool worn = ClothesWornNow(actor);
 			if (worn || job.tries - job.stripTry >= kEquipTries) {
 				LogClothes(job, worn);
-				return true;
+				return EndOrWatch(job);
 			}
 			// Not on the strip-decision frame itself (fix round 5): Decide already equipped this frame; first retry at +15.
 			if (job.tries != job.stripTry && (job.tries - job.stripTry) % kEquipEvery == 0) {

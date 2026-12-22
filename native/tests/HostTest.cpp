@@ -3,6 +3,7 @@
 // tests the parts of the plugin that are plain logic: the rule for the dead, Eligible, the S9 entry search, the
 // repair list, the queues, the frame seat's gate, the INI and the suit table.
 #include "AddressLibrary.h"
+#include "ClothesWatch.h"
 #include "Eligible.h"
 #include "FrameGate.h"
 #include "Game.h"
@@ -200,6 +201,15 @@ static void TestSeats(const char* exePath, const char* libPath)
 			          bytesAt(0xB67352, { 0x83, 0xF9, 0x01, 0x75, 0x1E, 0x48, 0x8B, 0x07, 0x83, 0x78, 0x1C, 0x00, 0x7F, 0x15,
 			                                0xC7, 0x02, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x47, 0x28, 0x8B, 0x00 }),
 				"removal stops after the count is met: the take lowers it (0xB673A5), the per-entry step then returns 0 (0xB67352..0xB67360)");
+			// Fix round "clothes after the outfit reset": the reset 0xB5F8F0 ends in 0x12D4B20 (call at 0xB5FC2D), which
+			// visits the inventory (0x12DBD10 from 0x12D4D58; that walk takes worn ARMO entries only: cmp byte
+			// [rcx+0x2E], 0x22 at 0x12DBD7E, test byte [rsi+rax+0x20], 7 at 0x12DBD88), unequips through Unequip
+			// (0x12D4EDA) and equips through Equip (0x12D5AC9). The outfit equip 0x18F8170 equips the entries whose extra
+			// 0x86 names the outfit (mov dl, 0x86 / extra lookup at 0x18F82A0/0x18F82A5; Equip at 0x18F8369).
+			Check(callsAt(0xB5FC2D, 0x12D4B20) && callsAt(0x12D4D58, 0x12DBD10) && bytesAt(0x12DBD7E, { 0x80, 0x79, 0x2E, 0x22 }) &&
+			          bytesAt(0x12DBD88, { 0xF6, 0x44, 0x06, 0x20, 0x07 }) && callsAt(0x12D4EDA, unequip) && callsAt(0x12D5AC9, equip) &&
+			          bytesAt(0x18F82A0, { 0xB2, 0x86 }) && callsAt(0x18F82A5, 0x347170) && callsAt(0x18F8369, equip),
+				"the outfit reset ends in 0x12D4B20 (0xB5FC2D): worn-ARMO walk (0x12DBD10), Unequip at 0x12D4EDA, Equip at 0x12D5AC9; outfit equip by extra 0x86 (0x18F8170)");
 		}
 
 		// Fix round 3, finding 5/6: the mask function returns 0 only when it has no 3D. Past the dead early-out it asks
@@ -893,6 +903,74 @@ static void TestFrameGate()
 	Check(g.Calls() == 7 && g.NotMainCalls() == 4 && g.SameFrames() == 1 && g.Frames() == 2, "frame gate: counters");
 }
 
+// Fix round "clothes after the outfit reset": the watch of a body that had no 3D at the clothes decision.
+static void TestWatch()
+{
+	using clothes::Watch;
+	using clothes::WatchAct;
+	using clothes::WatchStep;
+	using clothes::kWatchEquipEvery;
+	using clothes::kWatchEquips;
+	using clothes::kWatchFor3D;
+	using clothes::kWatchSettle;
+
+	// Never drawn: waits, then gives up exactly at kWatchFor3D, never equips.
+	{
+		Watch    w;
+		WatchAct a = WatchAct::Wait;
+		std::uint32_t n = 0;
+		while ((a = WatchStep(w, false, false, true)) == WatchAct::Wait) {
+			++n;
+		}
+		Check(a == WatchAct::DoneNo3D && n + 1 == kWatchFor3D && w.equips == 0, "watch: no 3D -> ends after kWatchFor3D frames, no equip");
+	}
+	// Run 5's body: drawn, clothes still worn after the settle -> done, no equip; nothing is looked at before the settle.
+	{
+		Watch w;
+		Check(WatchStep(w, false, false, true) == WatchAct::Wait && WatchStep(w, false, false, true) == WatchAct::Wait, "watch: waits for the 3D");
+		bool early = false;
+		for (std::uint32_t i = 0; i < kWatchSettle; ++i) {
+			early |= WatchStep(w, true, false, true) != WatchAct::Wait;  // unworn during the reset: not acted on yet
+		}
+		Check(!early, "watch: nothing done while the outfit reset may still run (kWatchSettle frames after the first 3D)");
+		Check(WatchStep(w, true, true, true) == WatchAct::DoneWorn && w.equips == 0, "watch: worn after the settle -> done, no equip");
+	}
+	// Unworn after the reset: one equip, retried every kWatchEquipEvery, done once worn.
+	{
+		Watch w;
+		for (std::uint32_t i = 0; i < kWatchSettle; ++i) {
+			WatchStep(w, true, false, true);
+		}
+		Check(WatchStep(w, true, false, true) == WatchAct::Equip && w.equips == 1, "watch: unworn and carried after the settle -> equip");
+		bool waited = true;
+		for (std::uint32_t i = 1; i < kWatchEquipEvery; ++i) {
+			waited &= WatchStep(w, true, false, true) == WatchAct::Wait;
+		}
+		Check(waited && WatchStep(w, true, false, true) == WatchAct::Equip && w.equips == 2, "watch: the next equip comes kWatchEquipEvery frames later");
+		Check(WatchStep(w, true, true, true) == WatchAct::DoneWorn && w.equips == 2, "watch: worn -> done");
+	}
+	// Bounded: at most kWatchEquips equips, then FAILED.
+	{
+		Watch    w;
+		WatchAct a = WatchAct::Wait;
+		std::uint32_t steps = 0, equips = 0;
+		while ((a = WatchStep(w, true, false, true)) == WatchAct::Wait || a == WatchAct::Equip) {
+			equips += a == WatchAct::Equip ? 1u : 0u;
+			++steps;
+		}
+		Check(a == WatchAct::DoneFailed && equips == kWatchEquips && w.equips == kWatchEquips && steps == kWatchSettle + kWatchEquips * kWatchEquipEvery,
+			"watch: at most kWatchEquips equips, then FAILED");
+	}
+	// Taken (nothing carried): no equip, done. A drawn body that stops being drawn (cell left) keeps its settle count.
+	{
+		Watch w;
+		for (std::uint32_t i = 0; i < kWatchSettle; ++i) {
+			WatchStep(w, i % 2 == 0, false, false);
+		}
+		Check(WatchStep(w, false, false, false) == WatchAct::DoneTaken && w.equips == 0, "watch: nothing carried after the settle -> taken, no equip");
+	}
+}
+
 static void TestIdTable()
 {
 	static IdTable<4> table;
@@ -1053,6 +1131,7 @@ int main(int argc, char** argv)
 	TestLootSearch();
 	TestRetryList();
 	TestIdTable();
+	TestWatch();
 	TestFrameGate();
 	TestQueue();
 	TestSettings();

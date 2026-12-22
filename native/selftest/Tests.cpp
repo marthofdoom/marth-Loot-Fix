@@ -1,5 +1,6 @@
 #include "SelfTest_internal.h"
 
+#include "ClothesWatch.h"
 #include "Eligible.h"
 #include "MaskFix.h"
 
@@ -562,6 +563,10 @@ namespace swl::selftest
 		// T09: with no mask known the clothes job waits while the body is dying for up to 600 frames (Clothes.cpp
 		// kDyingWait) and under tcai a console-killed body stays at life 1 (run 3), so the job's line comes after ~600.
 		constexpr std::uint64_t kNoMaskSettle = 900;
+		// T09, fix round "clothes after the outfit reset": frames the clothes job's watch line is waited for after the
+		// settle (first 3D, then clothes::kWatchSettle, then at most kWatchEquips equips kWatchEquipEvery apart).
+		constexpr std::uint64_t kWatchWait = 900;
+		static_assert(kWatchWait > clothes::kWatchSettle + clothes::kWatchEquips * clothes::kWatchEquipEvery + 600);
 		constexpr std::uint32_t kPhaseTake = 200;      // T05: the take after the death checks (above the spawn's 100)
 
 		enum class Want : std::uint8_t
@@ -1389,8 +1394,18 @@ namespace swl::selftest
 			if (KillDidNotTake(c, actor)) {
 				return;
 			}
-			FactDeath(c);
 			const std::string id = Id8(c.body);
+			// Fix round "clothes after the outfit reset": the clothes job watches a body that had no 3D at its decision
+			// until the first 3D and the outfit reset are past; grade after the watch's line (bounded).
+			std::uint32_t given = 0;
+			std::string   watchLine;
+			const bool    hasClothes = ClothesGivenOf(c.body, given);
+			const bool    watched = SawLine(c.mark, "clothes " + id + " after 3D:", nullptr, &watchLine);
+			if (hasClothes && !watched && c.In() < kAfterSettle + kWatchWait) {
+				SampleDeath(c, actor, kNoMaskSettle);
+				return;
+			}
+			FactDeath(c);
 			const Snapshot    after = Snap(actor, true);
 			std::string       none;
 			const bool        noMask = SawLine(c.mark, "strip " + id + " none:", nullptr, &none);
@@ -1476,6 +1491,18 @@ namespace swl::selftest
 				}
 			}
 			c.Check("worn.listed", notListed == 0, Num(worn - notListed) + "/" + Num(worn) + unlisted, "every worn piece");
+			// Owner ruling: the body is drawn whole. After the engine's outfit reset (run 5) the clothes the job gave are
+			// worn again, not only carried.
+			if (hasClothes) {
+				if (watched) {
+					c.Check("clothes.after.3d.line", watchLine.find(": worn ") != std::string::npos, watchLine, "clothes " + id + " after 3D: worn ...");
+				} else {
+					c.Step("no watch line for %s (the body had a mask at the clothes decision, or the watch did not end in %llu frames)", id.c_str(),
+						static_cast<unsigned long long>(kWatchWait));
+				}
+				c.Check("clothes.worn.after.reset", WornForm(after, given),
+					Hex8(given) + " " + Num(CarriedOf(after, given)) + " carried, " + (WornForm(after, given) ? "worn" : "not worn"), Hex8(given) + " worn");
+			}
 			const std::uint32_t life = LifeOf(actor);
 			std::string         kind = noMask ? none.substr(none.find("none:")) : lines.empty() ? "mask known, nothing hidden" : Num(lines.size()) + " strip lines";
 			if (noMask && !lines.empty()) {
@@ -2176,6 +2203,17 @@ namespace swl::selftest
 				std::string line;
 				const bool  repair = SawLine(mark, "repair " + Id8(b.id) + " ", nullptr, &line);
 				c.Check((n + "no.repair").c_str(), !repair, repair ? line : "none", "no repair line");
+				// Fix round "clothes after the outfit reset": every body the clothes job gave or kept clothes for still
+				// wears them, unless they were taken (not carried any more).
+				std::uint32_t given = 0;
+				if (ClothesGivenOf(b.id, given)) {
+					if (CarriedOf(now, given) == 0) {
+						c.Step("%sclothes %s taken (not carried)", n.c_str(), Hex8(given).c_str());
+					} else {
+						c.Check((n + "clothes.worn").c_str(), WornForm(now, given), Hex8(given) + (WornForm(now, given) ? " worn" : " carried, not worn"),
+							Hex8(given) + " worn");
+					}
+				}
 			}
 		}
 
