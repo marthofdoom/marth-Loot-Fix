@@ -25,4 +25,4 @@ No plugin file (ESM) is needed. See `README.md` for settings and known limits.
 
 ## Build
 The build is reproducible (`native/build.sh`). SHA-256 of the release `marthLootFix.dll`:
-`d02bf9032a225e678a1977bb7e90399b1aaa70659f3a1b883645ea624bbd9fee`
+`264e198d9fbb93325a40ca5305e61848dfd3ecf4ce40fd7b08ff2c7aa8781eb7`

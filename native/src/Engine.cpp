@@ -27,9 +27,6 @@ namespace swl::engine
 		g.inventoryChanged = reinterpret_cast<InventoryChangedFn>(fn(kFn_InventoryChanged));
 		g.lookupForm = reinterpret_cast<LookupFormFn>(fn(kFn_LookupFormByID));
 		g.lookupFile = reinterpret_cast<LookupFileFn>(fn(kFn_LookupFileByName));
-		g.localToRuntime = reinterpret_cast<LocalToRuntimeFn>(fn(kFn_FileLocalToRuntimeId));
-		g.addPerk = reinterpret_cast<AddPerkFn>(fn(kFn_AddPerk));
-		g.findPerk = reinterpret_cast<FindPerkFn>(fn(kFn_FindPerk));
 		g.equipManager = reinterpret_cast<void* const*>(fn(kData_EquipManager));
 		g.handleRegistry = reinterpret_cast<void* const*>(fn(kData_HandleRegistry));
 		g.dataHandler = reinterpret_cast<void* const*>(fn(kData_DataHandler));

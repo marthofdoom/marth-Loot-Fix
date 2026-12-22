@@ -20,7 +20,7 @@
 // taken as a load only if no other request was seen either and the main loop stopped for kUnseenLoadGapMs or more
 // (a load stops it: run 6 OBSERVED 3165 ms for a small save; the save before it did not stop the seat at all).
 //
-// Fix round "runs 12-14: the load watch triggers the hang" (_local/HANDOFF-V1.md). A request alone clears nothing:
+// Fix round "runs 12-14: the load watch triggers the hang" (Docs/PLAN-V1.md 3.5). A request alone clears nothing:
 // until the load has run, the world the jobs act on is still the one the deaths and requests were made in (no frame
 // seat runs during the load, PLAN-THREADING.md 6), so the jobs go on as they did before the watch (7f94b2e). Only a
 // load that has run (Loaded, GapLoad) moves the epoch and empties the clothes jobs and raw notes; repair requests are

@@ -36,9 +36,6 @@ namespace swl
 		kFn_InventoryChanged,
 		kFn_LookupFormByID,
 		kFn_LookupFileByName,
-		kFn_FileLocalToRuntimeId,
-		kFn_AddPerk,
-		kFn_FindPerk,
 
 		// Read.
 		kData_Player,

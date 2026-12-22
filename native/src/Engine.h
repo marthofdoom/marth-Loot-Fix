@@ -44,9 +44,6 @@ namespace swl::engine
 	using InventoryChangedFn = void (*)(void* actor);                 // after the unlock: 0x18DA85F
 	using LookupFormFn = void* (*)(std::uint32_t id);
 	using LookupFileFn = void* (*)(void* dataHandler, const char* name);  // Game.GetFormFromFile: 0x200A5DC
-	using LocalToRuntimeFn = void (*)(void* file, std::uint32_t* id);      // 0x200A5FB
-	using AddPerkFn = void (*)(void* actor, void* perk, std::uint8_t, std::uint8_t, bool);  // (actor, perk, 0, 5, 1): 0x1FC490D
-	using FindPerkFn = void* (*)(void* actor, void* perk);  // Actor.HasPerk: 0x1FC4A16
 
 	struct Functions
 	{
@@ -68,9 +65,6 @@ namespace swl::engine
 		InventoryChangedFn    inventoryChanged = nullptr;
 		LookupFormFn          lookupForm = nullptr;
 		LookupFileFn          lookupFile = nullptr;
-		LocalToRuntimeFn      localToRuntime = nullptr;
-		AddPerkFn             addPerk = nullptr;
-		FindPerkFn            findPerk = nullptr;
 
 		void* const* equipManager = nullptr;
 		void* const* handleRegistry = nullptr;

@@ -18,7 +18,7 @@ No statement from Bethesda was found, so "why" is inferred. Each cause is marked
 5. **Phantom loot (confirmed).** The faction death lists (`LLD_*`) also roll clothes and legendary gear the enemy was not wearing. Once worn gear is lootable these are duplicates. Fix: remove only the not-worn gear rolls; leave ammo, credits and aid alone. Legendary drops need care, since that list is how players get legendaries.
 
 ## Decided (2026-12-20)
-- **Economy:** item values stay vanilla and weight is the limit. The arithmetic shows a problem once loot is ferried to a ship, so an optional file lowers the sell price of all gear (`PLAN-SELL-PRICE.md`). Damage does not matter.
+- **Economy:** item values stay vanilla and weight is the limit. The arithmetic shows a problem once loot is ferried to a ship, so an optional sell-price change was explored; it is shelved and not part of v1.0.0 (`PLAN-SELL-PRICE.md`). Damage does not matter.
 - **Undressed bodies:** enemies without a clothes outfit get clothes under the suit. Those clothes are worn gear like any other.
 
 ## Compatibility seen so far

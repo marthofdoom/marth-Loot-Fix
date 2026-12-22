@@ -5,7 +5,7 @@
 // the game data, looks for mods that do the same job, checks the code once more and then installs all seven seats,
 // or none.
 //
-// The per-frame jobs (log drain, strip and clothes, mask repair, sell perk) run in the frame seat S10 (FrameSeat
+// The per-frame jobs (log drain, strip and clothes, mask repair) run in the frame seat S10 (FrameSeat
 // below, Docs/PLAN-THREADING.md): on the engine's main thread, once per engine frame, at the top of the main-loop pass.
 // The release registers no SFSE task.
 #include "AddressLibrary.h"
@@ -22,7 +22,6 @@
 #include "MaskFix.h"
 #include "Patch.h"
 #include "Seats.h"
-#include "SellPerk.h"
 #include "Settings.h"
 #include "Version.h"
 #ifdef LOOTFIX_DEV_SELFTEST
@@ -230,11 +229,13 @@ namespace
 	// and it returns the original's value. Then, outside SFSE's task mutex and before the pass posts either of its job
 	// phases, the gate decides, and on Run the jobs run.
 	//
-	// Boundary: this is the only hook that logs, allocates or takes engine locks, and only because it runs the jobs on
-	// the engine's main thread at a point where nothing is held and no job phase of the pass runs (plan 2.2). Its body
-	// is the gate (GetCurrentThreadId and two loads) and, on Run only, the jobs. Every other hook (S1, S1b, S5, S6, S7,
-	// S9) never logs, allocates or locks: it pushes to a fixed ring that the jobs empty here. After load, every log
-	// line comes from here, or from OnPreLoadGame when that runs on the engine's main thread outside the jobs
+	// Boundary: this is the only hook that logs or allocates, and only because it runs the jobs on the engine's main
+	// thread at a point where nothing is held and no job phase of the pass runs (plan 2.2). Its body is the gate
+	// (GetCurrentThreadId and two loads) and, on Run only, the jobs. The other hooks (S1, S1b, S5, S6, S7, S9) never log
+	// or allocate: what they have for the jobs goes into fixed rings that are emptied here. They take no engine lock
+	// themselves, except S9 (Loot.cpp): by design it takes the actor's recursive inventory write lock to find the leaving
+	// piece and, with the lock released, calls Unequip on the caller's thread (PLAN-V1.md 3.4 and section 8). After load,
+	// every log line comes from here, or from OnPreLoadGame when that runs on the engine's main thread outside the jobs
 	// (log::Line is single-threaded).
 	using RunQueueFn = bool (*)(void* queue);
 	RunQueueFn        g_runQueue = nullptr;  // the call site's callee 0x28D7FD0, filled by Plan
@@ -321,7 +322,6 @@ namespace
 		events::Drain();
 		clothes::RunClothesJob();  // first: a new body is stripped before the repair job stores a mask for it
 		mask::RunRepairJob();
-		sellperk::OnFrame();
 #ifdef LOOTFIX_DEV_SELFTEST
 		selftest::Tick(g_gate);
 #endif
@@ -368,7 +368,7 @@ namespace
 			// No exception may leave the hook into the engine's main loop (plan 8).
 			g_inJobs = false;
 			g_jobsStopped = true;
-			log::Line("!!!! frame seat: a job failed (C++ exception): no hidden-gear strip, no clothes, no mask repair, no sell perk until the game restarts");
+			log::Line("!!!! frame seat: a job failed (C++ exception): no hidden-gear strip, no clothes, no mask repair until the game restarts");
 		}
 		return result;
 	}
@@ -493,6 +493,14 @@ namespace
 		return ReadWholeFile(path, bytes) && PluginsTxtHasActive(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), plugin);
 	}
 
+	// Is a plugin file loaded? As Game.IsPluginInstalled does (0x200E5B0). False when there is no data handler.
+	bool IsPluginLoaded(const char* name)
+	{
+		void* const dataHandler = *engine::g.dataHandler;
+		void* const file = dataHandler ? engine::g.lookupFile(dataHandler, name) : nullptr;
+		return file && game::At<std::uint8_t>(file, game::kFile_CompileIndex) != 0xFF;
+	}
+
 	// Docs/PLAN-V1.md 3.11, layers 1 and 2. Layer 3 is the code check that follows.
 	const char* FindRival(char* why, std::size_t whySize)
 	{
@@ -503,7 +511,7 @@ namespace
 			}
 		}
 		for (const std::string& plugin : g_settings.rivalPlugins) {
-			const bool engine = sellperk::IsPluginLoaded(plugin.c_str());
+			const bool engine = IsPluginLoaded(plugin.c_str());
 			if (engine || PluginsTxtActive(plugin)) {
 				std::snprintf(why, whySize, "%s is %s, a mod that does the same job (sRivalPlugins)", plugin.c_str(),
 					engine ? "loaded" : "active in Plugins.txt");
@@ -575,7 +583,6 @@ namespace
 			g_settings.giveClothes = false;
 			log::Line("!!!! clothes: sClothes_Default has no usable form, so no clothes are given at death (bGiveClothes is now 0)");
 		}
-		sellperk::Resolve();
 
 		bool stuck = false;
 		if (!Install(stuck)) {

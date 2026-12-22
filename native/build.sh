@@ -38,7 +38,7 @@ fi
 echo "ok   the mask vtable slot 0x4CB9BE8 is named only by its guard"
 # MIT only: the one third-party header is SFSE's PluginAPI.h.
 if grep -rhoE '#include *[<"][^>"]+[>"]' "$HERE/src" "$HERE/selftest" --include='*.cpp' --include='*.h' --exclude-dir=probe | sort -u \
-	| grep -vE '"(AddressLibrary|Clothes|ClothesWatch|Eligible|Engine|Events|FrameGate|Game|IdTable|LoadEpoch|LoadWatch|Log|Loot|LootSearch|MaskFix|MaskRule|Patch|Queue|RetryList|SeatCheck|Seats|SellPerk|Settings|Strip|SuitFamily|SuitFamilies|Version|PluginAPI|SelfTest|SelfTest_internal|StTable)\.(h|inc)"' \
+	| grep -vE '"(AddressLibrary|Clothes|ClothesWatch|Eligible|Engine|Events|FrameGate|Game|IdTable|LoadEpoch|LoadWatch|Log|Loot|LootSearch|MaskFix|MaskRule|Patch|Queue|RetryList|SeatCheck|Seats|Settings|Strip|SuitFamily|SuitFamilies|Version|PluginAPI|SelfTest|SelfTest_internal|StTable)\.(h|inc)"' \
 	| grep -vE '<[a-z_]+>|<(Windows|ShlObj|TlHelp32|intrin)\.h>'; then
 	echo "FAIL an include that is not ours, SFSE's PluginAPI.h, Windows or the C++ library"; exit 1
 fi
@@ -82,12 +82,6 @@ echo "ok   release sources name no SFSE task outside the self-test blocks (the j
 echo "== suit families and shipped INI against Starfield.esm"
 python3 -I "$ROOT/tools/suitfamilies/gen_suit_families.py" "$SF_ESM" --check --ini "$INI"
 
-echo "== optional sell-price plugin: generate and verify against Starfield.esm"
-python3 -I "$ROOT/tools/sellprice/generate.py" "$SF_ESM" > "$OUT/sellprice-generate.txt" || { cat "$OUT/sellprice-generate.txt"; exit 1; }
-python3 -I "$ROOT/tools/sellprice/verify.py" "$SF_ESM" > "$OUT/sellprice-verify.txt" || { grep -E 'FAIL|RESULT' "$OUT/sellprice-verify.txt"; exit 1; }
-grep -c '^PASS' "$OUT/sellprice-verify.txt" | sed 's/^/ok   sell-price plugin checks passed: /'
-tail -n 1 "$OUT/sellprice-verify.txt"
-
 echo "== offline checks against the exe"
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -pthread -I"$HERE/src" -o "$OUT/HostTest" \
 	"$HERE/tests/HostTest.cpp" "$HERE/src/AddressLibrary.cpp" "$HERE/src/SeatCheck.cpp" "$HERE/src/Seats.cpp" "$HERE/src/PatchBytes.cpp" \
@@ -129,10 +123,10 @@ load_test() {
 	grep -q 'LoadTest: 0 failure(s)' "$OUT/$2.txt" || { echo "FAIL load test"; exit 1; }
 	grep 'READY' "$OUT/$2.log"
 	grep -q 'marth Loot Fix READY: all 7 seats installed, 12 engine ranges vanilla' "$OUT/$2.log" \
-		&& grep -q 'checks: 41 seats and 12 ranges, 0 refused' "$OUT/$2.log" \
+		&& grep -q 'checks: 38 seats and 12 ranges, 0 refused' "$OUT/$2.log" \
 		&& grep -q 'seat verified S10 main-loop pass: command-queue run call: id 99406, 0x1888504' "$OUT/$2.log" \
 		&& grep -q 'installed S10 main-loop pass: command-queue run call at 0x1888504' "$OUT/$2.log" \
-		|| { echo "FAIL the load log does not show S10 verified and installed with 7 seats, 41 table rows and 12 ranges"; exit 1; }
+		|| { echo "FAIL the load log does not show S10 verified and installed with 7 seats, 38 table rows and 12 ranges"; exit 1; }
 }
 
 # Exports and imports of a DLL. $1 = DLL, $2 = output file.
@@ -158,7 +152,7 @@ dll_check "$OUT/msvc/marthLootFix.dll" "$OUT/dll.txt"
 
 echo "== the release DLL holds nothing of the self-test (Docs/PLAN-SELFTEST.md 1)"
 # 1. The release target's source list.
-RELEASE_SOURCES="AddressLibrary Clothes Eligible Engine Events Log Loot LootSearch Main MaskFix PatchBytes PatchMemory SeatCheck Seats SellPerk Settings Strip SuitFamily"
+RELEASE_SOURCES="AddressLibrary Clothes Eligible Engine Events Log Loot LootSearch Main MaskFix PatchBytes PatchMemory SeatCheck Seats Settings Strip SuitFamily"
 want=$(for n in $RELEASE_SOURCES; do echo "src/$n.cpp.obj"; done | sort)
 got=$(grep -oE 'CMakeFiles/marthLootFix\.dir/[^ :|]+\.obj' "$OUT/msvc/build.ninja" | sed 's,CMakeFiles/marthLootFix\.dir/,,' | sort -u)
 if [ "$want" != "$got" ] || grep -q 'LOOTFIX_DEV_SELFTEST=1' "$OUT/msvc/build.ninja" || ! grep -q '^LOOTFIX_DEV_SELFTEST:BOOL=OFF$' "$OUT/msvc/CMakeCache.txt"; then

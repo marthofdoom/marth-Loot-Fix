@@ -1239,7 +1239,7 @@ static void TestSettings()
 				  ParseFormIds("", ids) && ids.empty(),
 			"INI: form id lists");
 		Check(SameName("StrippingArmor.ESM", "strippingarmor.esm") && !SameName("a.esm", "a.esp"), "names compare without case");
-		Check(PluginsTxtHasActive("# comment\r\n*Starfield.esm\r\nStrippingArmor.esm\r\n*marthLootFix-SellPrice.esm\r\n", "marthlootfix-sellprice.esm") &&
+		Check(PluginsTxtHasActive("# comment\r\n*Starfield.esm\r\nStrippingArmor.esm\r\n*SomeOtherPlugin.esm\r\n", "someotherplugin.esm") &&
 				  !PluginsTxtHasActive("*Starfield.esm\nStrippingArmor.esm\n", "StrippingArmor.esm"),
 			"Plugins.txt: only active lines count");
 	}

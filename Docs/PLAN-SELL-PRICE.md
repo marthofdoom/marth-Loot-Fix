@@ -1,5 +1,7 @@
 # Sell price of gear: companion plan
 
+Shelved (not part of v1.0.0): the owner dropped the sell-price change from v1 on 2026-12-21; this is kept for later work and is unsupported.
+
 Decision (2026-12-20): prices stay vanilla and weight is the limit. Only if the arithmetic shows an economy problem is the sell price of all gear lowered, across the board. No link to damage.
 
 ## What the arithmetic says

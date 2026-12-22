@@ -34,7 +34,7 @@ Marks, as in `PLAN-V1.md`:
 3. **DATA + READ** A suit can be hidden on a living actor anywhere.
    No breathable interior is needed. See 4.4.
 4. **READ** The sell-price function 0xD834A0 has **no item argument**.
-   The optional sell-price ESM probably cannot tell a suit from a gun.
+   The optional sell-price ESM (shelved, not part of v1.0.0) probably cannot tell a suit from a gun.
    See section 8. This needs a planning decision before the ESM ships.
 5. **DATA** `QASmoke` (CELL 0x002BE3A9) has the interior flag set
    (DATA flags 0x0001). It is an interior cell.
@@ -119,7 +119,7 @@ Marks, as in `PLAN-V1.md`:
 
 - Start condition, checked each frame in `Tick`: the mod is installed;
   the player has a process and a parent cell (`+0x228`, `+0xB0`, the
-  test `SellPerk.cpp` uses) for `iStartFrames` frames in a row.
+  test `SellPerk.cpp` used; that file was removed in v1.0.0) for `iStartFrames` frames in a row.
 - **OBSERVED**: the test profile starts a new game with `coc QASmoke`.
   So one launch with the dev DLL and the file is the whole procedure.
 - A console command or key as trigger was rejected: input automation
@@ -797,6 +797,8 @@ Facts the runner collects while the tests run (section 9, `FACT`):
 ---
 
 ## 8. Sell price
+
+Shelved: the sell-price change and its ESM are not part of v1.0.0, and `SellPerk.cpp` was removed. See `PLAN-SELL-PRICE.md`. The text below is kept for later work.
 
 **READ** 0xD834A0 (id 69504), all of it:
 

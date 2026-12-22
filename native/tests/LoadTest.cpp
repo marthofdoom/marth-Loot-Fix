@@ -1,7 +1,7 @@
 // Loads the finished DLL the way SFSE does, but inside this test program instead of the game.
 // The game's file is copied to its preferred address as plain data, so every seat and range is verified and
-// patched for real. The game data the plugin reads after data load (keywords, the human race, the clothes, the
-// optional sell-price plugin) is faked by small stand-ins for two lookup functions. The game itself never runs.
+// patched for real. The game data the plugin reads after data load (keywords, the human race, the clothes, a rival
+// plugin file) is faked by small stand-ins for two lookup functions. The game itself never runs.
 #include <Windows.h>
 #include <ShlObj.h>
 
@@ -74,17 +74,14 @@ namespace
 
 	// --- fake game data ---
 	bool g_raceShowsWorn = false;
-	bool g_sellPlugin = false;
-	bool g_sellLight = false;
+	bool g_rivalPlugin = false;
 
 	alignas(16) std::uint8_t g_keywords[6][0x40];
 	alignas(16) std::uint8_t g_human[0x40];
 	alignas(16) std::uint8_t g_race[0x200];
 	alignas(16) std::uint8_t g_armor[0x300];
-	alignas(16) std::uint8_t g_perk[0x80];
 	alignas(16) std::uint8_t g_file[0x300];
 	alignas(16) std::uint8_t g_dataHandler[0x2000];
-	std::uint32_t            g_perkAsked = 0;
 
 	bool RaceHas(void*, void* keyword, void**) { return g_raceShowsWorn && keyword == g_keywords[5]; }
 	bool ArmorHas(void*, void* keyword, void** context)
@@ -115,25 +112,15 @@ namespace
 		if (id == 0x0001D1D7) {
 			return g_armor;
 		}
-		if ((id & 0xFFF) == 0x800 && (id >> 24) >= 0xFD) {
-			g_perkAsked = id;
-			return g_perk;
-		}
-		if (id == 0x05000800) {
-			g_perkAsked = id;
-			return g_perk;
-		}
 		return nullptr;
 	}
 
 	void* FakeLookupFile(void* dataHandler, const char* name)
 	{
-		if (dataHandler != g_dataHandler || !g_sellPlugin || _stricmp(name, "marthLootFix-SellPrice.esm") != 0) {
+		if (dataHandler != g_dataHandler || !g_rivalPlugin || _stricmp(name, "StrippingArmor.esm") != 0) {
 			return nullptr;
 		}
-		Put<std::uint32_t>(g_file, 0x1B8, g_sellLight ? 0x100u : 0u);
-		Put<std::uint8_t>(g_file, 0x218, g_sellLight ? 0xFE : 0x05);
-		Put<std::uint16_t>(g_file, 0x21A, 0x003);
+		Put<std::uint8_t>(g_file, 0x218, 0x05);  // compile index: loaded
 		return g_file;
 	}
 
@@ -150,7 +137,6 @@ namespace
 		Put<std::uint8_t>(g_armor, 0x2E, 0x22);
 		Put<std::uint32_t>(g_armor, 0x28, 0x0001D1D7u);
 		Put<void*>(g_armor, 0x230, g_armorKeywords);
-		Put<std::uint8_t>(g_perk, 0x2E, 0x6A);
 		for (std::size_t i = 0; i < std::size(kKeywordSlots); ++i) {
 			Put<void*>(image, kKeywordSlots[i], g_keywords[i]);
 			Put<void*>(pristine.data(), kKeywordSlots[i], g_keywords[i]);
@@ -408,7 +394,7 @@ int wmain(int argc, wchar_t** argv)
 	g_listener = nullptr;
 	image[0x18DA76D + 1] ^= 1;
 	ResetWriteWatch(image, pristine.size());
-	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  S7") && Logged("checks: 41 seats and 12 ranges, 1 refused") && Logged("is OFF"),
+	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  S7") && Logged("checks: 38 seats and 12 ranges, 1 refused") && Logged("is OFF"),
 		"one changed byte in one seat refuses everything at load");
 	image[0x18DA76D + 1] ^= 1;
 	image[0x18E5690] ^= 1;
@@ -449,13 +435,13 @@ int wmain(int argc, wchar_t** argv)
 	WriteText(pluginsTxt, "# test\r\n*Starfield.esm\r\n*StrippingArmor.esm\r\n");
 	standDown("a rival plugin active in Plugins.txt: stand down", "StrippingArmor.esm is active in Plugins.txt", [] {}, [] {});
 	WriteText(pluginsTxt, "*Starfield.esm\r\nStrippingArmor.esm\r\n");
+	standDown("a rival plugin file loaded: stand down", "StrippingArmor.esm is loaded, a mod that does the same job", [] { g_rivalPlugin = true; },
+		[] { g_rivalPlugin = false; });
 	standDown("HumanRace already shows worn items: stand down", "HumanRace already carries ShowWornItemsKeyword", [] { g_raceShowsWorn = true; },
 		[] { g_raceShowsWorn = false; });
 
 	// --- installed ---
 	ResetWriteWatch(image, pristine.size());
-	g_sellPlugin = true;
-	g_sellLight = true;
 	g_listener = nullptr;
 	g_frame = nullptr;
 	g_taskAsked = false;
@@ -468,8 +454,6 @@ int wmain(int argc, wchar_t** argv)
 	const bool dev = Logged("DEV BUILD");
 	Check(Logged("marth Loot Fix READY: all 7 seats installed, 12 engine ranges vanilla, clothes on, take all takes worn gear"), "installed at data load: READY line (7 seats, 12 ranges)");
 	Check(Logged("installed S10 main-loop pass: command-queue run call at 0x1888504"), "S10 installed at 0x1888504");
-	Check(g_perkAsked == 0xFE003800 && Logged("sell price: marthLootFix-SellPrice.esm is loaded, perk FE003800 will be given to the player"),
-		"sell-price perk found in a light plugin: FE + small index 003 + 800");
 	Check(Logged("clothes: sClothes_CrimsonFleet: 0016D50B is not a playable ARMO") && !Logged("sClothes_Default: 0001D1D7"), "clothes pools checked, the default kept");
 	std::size_t changed = 0;
 	const std::size_t runs = PatchedPlaces(image, pristine, &changed);

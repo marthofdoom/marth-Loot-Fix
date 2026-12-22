@@ -16,6 +16,8 @@ Marks, as in `PLAN-V1.md`:
 
 ## 0. Summary
 
+Note: the sell-price perk (`SellPerk.cpp`/`.h`, `sellperk::OnFrame`) was removed in v1.0.0. Mentions of it below describe the code as it was when this plan was written.
+
 The release jobs (log drain, strip and clothes, mask repair, sell perk)
 were written for "main thread, once per frame". Under SFSE's task hook
 they run several times a frame (about 231 times a second in game run
@@ -158,7 +160,7 @@ Per call of the hook, after the original returned:
 3. `frame` equals the frame of the last run: no work, count it. (A pass
    that was abandoned before its `inc`.)
 4. Else remember `frame` and run, in today's order: `events::Drain`,
-   `clothes::RunClothesJob`, `mask::RunRepairJob`, `sellperk::OnFrame`,
+   `clothes::RunClothesJob`, `mask::RunRepairJob`, `sellperk::OnFrame` (removed in v1.0.0),
    and in the dev build `selftest::Tick`.
 
 Step 3 claims the frame before the jobs run.
@@ -415,7 +417,7 @@ during a loading screen or while the window is not active (1.3).
 | `kEquipTries` (137) | 300 | frames after the strip decision until a body that will not wear its clothes is left | 1.3 s | 10 / 5 / 2.1 s | keep; check against run data |
 | `deadSteps` rule (318 to 321) | 2 | two frames in a row past dying before "no mask at death" | could be one frame | two frames | keep |
 | `RetryList::kMaxTries` | 600 | tries for a repair request that is not ready | 2.6 s | 20 / 10 / 4.2 s | keep |
-| `sellperk::kSettleFrames` | 600 | frames in a row in the world before the perk is looked at, and between looks | 2.6 s, loads included | 20 / 10 / 4.2 s, loads excluded | keep |
+| `sellperk::kSettleFrames` (removed in v1.0.0) | 600 | frames in a row in the world before the perk is looked at, and between looks | 2.6 s, loads included | 20 / 10 / 4.2 s, loads excluded | keep |
 | `IdTable::kMaxAgeFrames` (with `kMaxAgeMs` 2000) | 120 | a note lives at least this many job frames and 2 s | 2 s (the frames were 0.5 s) | 4 / 2 / 2 s | keep |
 | `job.tries`, `entry.tries`, `dying ... life1=<n> frames` (log) | | frames | calls | engine frames | text unchanged |
 

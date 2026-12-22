@@ -53,7 +53,7 @@ namespace swl::selftest
 	bool          KillDefersFlag();
 	std::uint32_t PlayerHandleGlobal();
 	void*         Player();               // the PlayerCharacter, or null
-	bool          PlayerInWorld();        // a process and a parent cell, as SellPerk.cpp tests it
+	bool          PlayerInWorld();        // a process and a parent cell
 	std::uint32_t CellIdOf(const void* actor);  // form id of the parent cell, 0 without one
 	bool          Disabled(const void* ref);    // form flag 0x800 (+0x20), the bit the console Disable tests
 	// The TimeScale global (GLOB 0x3A) as the console GetGlobalValue reads it: form type 0x0A, float at +0x48. False

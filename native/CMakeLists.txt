@@ -28,7 +28,6 @@ add_library(marthLootFix SHARED
 	src/PatchMemory.cpp
 	src/SeatCheck.cpp
 	src/Seats.cpp
-	src/SellPerk.cpp
 	src/Settings.cpp
 	src/Strip.cpp
 	src/SuitFamily.cpp

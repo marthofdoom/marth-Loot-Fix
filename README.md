@@ -52,16 +52,18 @@ If the log says `marth Loot Fix is OFF`, the line names the reason, and the game
 | `sClothes_Default` | `0x0001D1D7` | Clothes for suits from other mods, and the fallback. |
 | `sRivalDlls` | `StrippingArmor.dll,LootWornArmor.dll` | Mods that do the same job. If one is loaded, this mod turns itself off. |
 | `sRivalPlugins` | `StrippingArmor.esm` | The same, for plugin files. |
-| `bLogChecks` | 0 | 1 writes one log line per loot event. For testing. |
+| `bLogChecks` | 0 | 1 writes check lines to the log (what the mod did to each body). For testing. |
 
 A missing key keeps its default. No setting hides or refuses worn gear that the body shows.
 
 ## Prices
-Prices are vanilla. An optional plugin to lower the sell price of gear was tried and left out of v1:
-the game's price calculation does not see which item is sold, so it could not single out gear.
+v1 sells at vanilla prices. An optional sell-price change was explored and shelved.
 
 ## Known limits
 - Bodies from before the mod are not specially handled. Everything above is for deaths that happen with the mod installed.
+- A human who dies before its body is drawn (no 3D yet) keeps any hidden gear. Its clothes are re-checked only if it is
+  first drawn within about 60 s of dying, and not at all if a save is loaded first. In that rare case taking its suit
+  can show skin.
 - StarUI HUD's quick-loot TAKE ALL always takes worn gear. `bTakeAllTakesWornGear=0` only affects the container menu.
 - If you take a body's clothes, bring it back to life without a full reset (console `resurrect`) and kill it again,
   it can get a second set of clothes. The game hands out the outfit again in the same way.
@@ -82,3 +84,4 @@ See `native/build.sh`. It builds with MSVC (msvc-wine works) and runs the offlin
 
 ## License
 MIT. See `LICENSE`.
+Third-party code and its license: see `THIRD-PARTY.txt`.

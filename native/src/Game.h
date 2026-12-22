@@ -31,7 +31,6 @@ namespace swl::game
 	inline constexpr std::uint8_t kType_Race = 0x11;
 	inline constexpr std::uint8_t kType_Armor = 0x22;
 	inline constexpr std::uint8_t kType_Actor = 0x4B;
-	inline constexpr std::uint8_t kType_Perk = 0x6A;
 
 	inline constexpr std::size_t kForm_VfPlayable = 0x130;  // bool (form, instance): vfunc used by the UI and the 10% roll
 

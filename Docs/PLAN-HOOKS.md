@@ -15,7 +15,7 @@ Tools used: a small Python script on top of capstone and the address library.
 > - "local equals 3" in the transfer function is a status value, not a mode. Quick loot has no Take All of its own; the button is StarUI HUD's. See V1 2.8, 3.6.
 > - Section 3b (sale value lowered by damage) is dropped: prices stay vanilla, and v1 has no plugin file.
 
-Sources not used: CommonLibSF, and the mods 16455, 5924, 4600 (not opened). SFSE 0.2.21: only `sfse/PluginAPI.h` is MIT (its LICENSE says the rest is "not under a permissive license"). I read `GameForms.h`, `GameExtraData.h`, `GameReferences.h` and `GameEvents.h` only to name form-type and extra-type numbers and a few field offsets, and each one used below was then confirmed in the exe. Nothing from them may be copied; the plugin writes its own declarations (section 6).
+Sources not used: CommonLibSF, and the mods 16455, 5924, 4600 (not opened). SFSE 0.2.21: only `sfse/PluginAPI.h` is MIT (its LICENSE says the rest is "not under a permissive license"). The form-type and extra-type numbers and the field offsets used below were confirmed by reading Starfield.exe. Nothing from SFSE's other files may be copied; the plugin writes its own declarations (section 6).
 
 ---
 

@@ -2,7 +2,7 @@
 
 Final plan, 2026-12-20. Plan only, no plugin code. Game: Starfield.exe 1.16.244.0. Address ids are from `versionlib-1-16-244-0.bin`. Every address is an RVA (image base 0x140000000).
 
-v1 is one SFSE DLL plus one INI file, and is complete with those two. No co-save, no Papyrus. One optional plugin file may sit beside it: the sell-price ESM of `PLAN-SELL-PRICE.md` (section 3.9); the DLL never depends on it.
+v1 is one SFSE DLL plus one INI file, and is complete with those two. No co-save, no Papyrus. The optional sell-price change is shelved and not part of v1.0.0 (see `PLAN-SELL-PRICE.md`).
 
 Marks used on every claim:
 
@@ -22,7 +22,7 @@ This document replaces the seat list and the design in `PLAN-HOOKS.md`. Where th
 1. Everything a dead human wears and shows is listed and can be taken by every route: suit, helmet, pack, clothes, hats. A suit, helmet or pack that the body wore but did not show when it died (owner ruling, 2026-12-21: "it's only lootable if visible") is removed from the inventory at death: deleted, not dropped (section 3.5). Enemies, civilians, guards, named characters. Only non-playable items and the engine's own quest-item rule stay out. Theft and ownership stay vanilla.
 2. The body is always drawn whole, and what is still worn is drawn. Suit off shows the clothes; clothes off shows skin; a helmet or pack left on stays visible. Skin shows only where nothing is worn. An untouched body never changes its look. This also holds after save and load and after leaving the cell and coming back. Gear is never hidden or refused as a fallback.
 3. A body that dies wearing a suit and carrying no clothes gets one set of ordinary clothes, worn under the suit. They are normal loot.
-4. Item values are vanilla and there is no damage or value feature. If the economy needs it, an optional ESM lowers the sell price of all gear across the board (`PLAN-SELL-PRICE.md`); the DLL's only part in that is section 3.9.
+4. Item values are vanilla and there is no damage or value feature. The optional sell-price change is shelved and not part of v1.0.0 (see `PLAN-SELL-PRICE.md`).
 5. Take All takes worn gear by default. One INI key turns that off for the button it can cover (section 6).
 6. NPC looters may take worn gear; the body updates the same way.
 7. **Bodies from before the mod are not specially handled** (owner ruling, 2026-12-21, fix round 3: "We don't care one bit about pre-mod happenings"). Rules 1 to 3 are for deaths the mod saw. A body that died before the mod was installed gets whatever the mechanisms above give it on their own (S1 lists its worn gear; S5 corrects its mask when the engine asks for it); nothing is stripped from it, nothing is repaired at a load, no clothes are added, and nothing is promised about how it looks.
@@ -260,14 +260,9 @@ Other mods' factions (PoI Faction Diversity was checked: it adds no ARMO) wear v
 
 **READ** the NPC loot visitor (id 63549) asks `LootableCount`, so S1 shows it worn gear on eligible corpses. **INFERRED**: its removal goes through `Actor::RemoveItem` like every player route; then S9 and S5 update the body. Check R11.
 
-### 3.9 The optional sell-price ESM
+### 3.9 The optional sell-price ESM (shelved)
 
-`PLAN-SELL-PRICE.md` describes an optional ESM with one perk that lowers the sell price of gear. The perk has to reach the player without a script and without overriding the Player record. The DLL can do that, and only when that ESM is loaded:
-
-- **READ** the Papyrus `Actor.AddPerk` native is 0x1FC48E0 (id 116659). Its work is one call: 0x1954810 (id 101220, first bytes `48 89 5C 24 08 44 88 4C`), `(Actor*, BGSPerk*, u8 0, u8 5, bool 1)`. That function takes the actor's perk lock itself (`actor+0x36C`) and finds an existing entry with 0x1955080 (id 101224), `entry* (Actor*, BGSPerk*)`. The meaning of the constants 0 and 5 is **INFERRED** (rank and a source code); they are passed as the native passes them.
-- Safe moment: the frame seat S10 (main thread, once per engine frame), once the player pointer is set and the player is not being loaded (same readiness idea as the repair job: try each frame until it succeeds once per session). Add only when 0x1955080 returns null. Perks are saved with the player, so later sessions find it already there.
-- **Not pinned**: how to find the perk form of an optional file. Its form id depends on the load order, and no lookup by file name or editor id has been read yet. That one read (or a fixed, reserved form id agreed with the ESM's generator) is owed before this part is coded. Until then the DLL does nothing here and logs nothing.
-- If the ESM is absent the DLL behaves exactly as described everywhere else in this plan.
+Shelved: the optional sell-price change is not part of v1.0.0, and the DLL applies no perk. See `PLAN-SELL-PRICE.md`.
 
 ### 3.10 Death-list loot that was never worn
 
@@ -439,7 +434,7 @@ Stage 1 is the riskiest claim (a corpse draws skin and clothes once its mask is 
 - Game update: ids resolve to other RVAs or bytes differ; same stand-down.
 - Public repository: no personal paths, names or long listings in docs or logs.
 
-**Threading summary.** S1, S1b: any thread, any lock, reads only. S5: any thread; calls `WornCount` as the engine does; for a dying body pushes a raw-mask note, and for a body whose cache differs a repair request (lock-free rings; the jobs are the only readers). S7: death thread, read lock held, queue push only. S9: caller's thread, takes the write lock (recursive). S6: main thread, sets a thread-local. S10: the engine's main thread at the top of the main-loop pass, after the original command-queue run (so after SFSE's tasks and outside SFSE's task mutex), before the pass's job phases; gate: main thread id and a new engine frame. Jobs: there, once per engine frame. Only S10 logs, allocates or takes engine locks after load; the other seats push to rings only.
+**Threading summary.** S1, S1b: any thread, any lock, reads only. S5: any thread; calls `WornCount` as the engine does; for a dying body pushes a raw-mask note, and for a body whose cache differs a repair request (lock-free rings; the jobs are the only readers). S7: death thread, read lock held, queue push only. S9: caller's thread, takes the write lock (recursive). S6: main thread, sets a thread-local. S10: the engine's main thread at the top of the main-loop pass, after the original command-queue run (so after SFSE's tasks and outside SFSE's task mutex), before the pass's job phases; gate: main thread id and a new engine frame. Jobs: there, once per engine frame. Only S10 logs or allocates after load. Engine locks are taken by S10's jobs and by S9, which takes the actor's recursive inventory write lock and calls Unequip on the caller's thread after releasing it, by design (3.4 and above); the other seats take no engine lock themselves. What the seats hand to the jobs goes through rings.
 
 ---
 
@@ -497,11 +492,11 @@ Nothing below can be settled by more reading at reasonable cost. Each has its st
 9. The worn flags are part of the loaded inventory, so the rule sees the true worn state as soon as the saved mask is back (R5: an untouched suited body must log no repair and keep its suit).
 10. A helmet is drawn without the suit bit, as a pack was seen to be (R3).
 11. The engine sets a helmet or pack bit only when that piece is worn, so clearing the bit of an unworn piece never changes an untouched body (R2: screenshot before touching).
-12. How to find the perk form of the optional sell-price ESM (3.9). Needs one more read, not a run.
+12. (Shelved, not part of v1.0.0; see `PLAN-SELL-PRICE.md`.) How to find the perk form of the optional sell-price ESM.
 13. The file names of the two rival mods (3.11). Needs a look at their download pages.
 14. (Fix round 1) Equip (0x19A20C0) puts clothes on a body at life state 1, or only a few frames later (R2). The job retries for 300 frames either way.
 15. (Fix round 1) The hidden-gear strip deletes the piece, drops nothing into the world and raises no crime (R4b): READ from 0xB66680, not yet seen.
-16. (Fix round 1) The player has no parent cell (+0xB0) at the main menu and for a while during a load, so the sell-price perk waits until the player has been in the world for 600 frames (run 1 added it at the main menu and again after the load).
+16. (Fix round 1) The player has no parent cell (+0xB0) at the main menu and for a while during a load. (The sell-price perk that waited on this is shelved and not part of v1.0.0.)
 17. (Fix round 2) The handle removal takes the piece itself or an entry equal to it by 0x63F060, and the handle stays valid between the unlock and the removal (INFERRED: the entry-removal function 0x644440 makes and releases handles, so the engine keeps the registry when entries move): R4b/R4c show it.
 18. (Fix round 3) The mask function's vfunc +0x560 and `ApplyWornVisibility`'s vfunc +0x558 name the same body 3D, so "the function returned 0" means "nothing drawn" (INFERRED from both being the 3D getters the two functions test before any work): R4d.
 19. (Fix round 3; fix round 4; fix round "pending state cleared on load") Closed by design (fix round "run 6: load detection": SFSE 0.2.21 sends no PreLoadGame, READ; the frame seat watches the save/load manager instead, 3.5): at a load every clothes job and raw note is dropped, and ring items stamped before it are dropped at the pop (3.5, "Across a save load"); since fix round "runs 12-14" only once the load has run, and repair requests are kept. Open: the thread of the message (the `load: cleared` line says), and a death pushed after the message from the world being left (R12).
