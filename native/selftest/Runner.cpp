@@ -9,15 +9,18 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstddef>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 
 #include <Windows.h>
 #include <ShlObj.h>
+#include <TlHelp32.h>
 
 #include "PluginAPI.h"
 
@@ -976,6 +979,313 @@ namespace swl::selftest
 		Out("armed: %zu tests; the run starts once the player has been in the world for %u frames in a row", g_plan.size(), g_ini.startFrames);
 	}
 
+	namespace
+	{
+		// Fix round "run 8: two job threads spin in the load". Run 8's peer recorder saw two engine job threads
+		// (BSJobs 9, BSJobs-Background) at 100 % CPU from T16's second coc on, and STALL lines said the main loop sat in
+		// its loading pass. With every STALL line the dev task names the busiest threads: CPU time per thread (Toolhelp
+		// snapshot + GetThreadTimes) since the previous STALL sample (the first one: over kFirstWindowMs), then for the
+		// kBusiest top ones three short looks 50 ms apart: SuspendThread, GetThreadContext (RIP, RSP), up to kStackHits
+		// stack qwords that point into the text of Starfield.exe, this DLL or the SFSE DLL, ResumeThread.
+		// While a thread is suspended nothing here allocates, locks, logs or calls into the loader (it may hold the
+		// heap or loader lock): names, stack bounds and module ranges are read before, lines are written after, and
+		// the looks go into fixed buffers on this stack. The current (main) thread is never suspended.
+		constexpr std::size_t   kCpuThreads = 1024;
+		constexpr std::size_t   kBusiest = 4;
+		constexpr std::uint32_t kLooks = 3;
+		constexpr DWORD         kLookGapMs = 50;
+		constexpr DWORD         kFirstWindowMs = 250;
+		constexpr std::size_t   kStackHits = 16;
+		constexpr std::size_t   kStackWords = 2048;  // 16 KB of stack from RSP at most
+		constexpr std::size_t   kTextRanges = 24;
+
+		struct CpuTime
+		{
+			DWORD         tid;
+			std::uint64_t cpu;  // kernel + user, 100 ns
+		};
+		CpuTime     g_cpuPrev[kCpuThreads];
+		std::size_t g_cpuPrevCount = 0;
+		bool        g_haveCpuPrev = false;
+		Clock::time_point g_cpuPrevAt;
+		CpuTime     g_cpuNow[kCpuThreads];
+		std::uint64_t g_otherPrev = 0;  // g_task.other at the previous sample: task calls on other threads meanwhile
+
+		std::uint64_t Ticks(const FILETIME& t) { return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime; }
+
+		std::size_t SampleCpu(CpuTime* out)
+		{
+			const DWORD  pid = GetCurrentProcessId();
+			const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+			if (snap == INVALID_HANDLE_VALUE) {
+				return 0;
+			}
+			THREADENTRY32 e{};
+			e.dwSize = sizeof(e);
+			std::size_t n = 0;
+			for (BOOL more = Thread32First(snap, &e); more && n < kCpuThreads; more = Thread32Next(snap, &e)) {
+				if (e.dwSize >= offsetof(THREADENTRY32, th32OwnerProcessID) + sizeof(e.th32OwnerProcessID) && e.th32OwnerProcessID == pid) {
+					if (const HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, e.th32ThreadID)) {
+						FILETIME created{}, exited{}, kernel{}, user{};
+						if (GetThreadTimes(t, &created, &exited, &kernel, &user)) {
+							out[n++] = { e.th32ThreadID, Ticks(kernel) + Ticks(user) };
+						}
+						CloseHandle(t);
+					}
+				}
+				e.dwSize = sizeof(e);
+			}
+			CloseHandle(snap);
+			return n;
+		}
+
+		struct TextRange
+		{
+			std::uintptr_t lo, hi;
+			std::uintptr_t base;
+			const char*    name;
+		};
+
+		std::size_t AddText(HMODULE module, const char* name, TextRange* out, std::size_t n)
+		{
+			if (!module) {
+				return n;
+			}
+			const auto* base = reinterpret_cast<const std::uint8_t*>(module);
+			const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+			const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+			const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+			for (WORD i = 0; i < nt->FileHeader.NumberOfSections && n < kTextRanges; ++i, ++section) {
+				if (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+					const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(base) + section->VirtualAddress;
+					out[n++] = { lo, lo + section->Misc.VirtualSize, reinterpret_cast<std::uintptr_t>(base), name };
+				}
+			}
+			return n;
+		}
+
+		const TextRange* InText(std::uint64_t value, const TextRange* ranges, std::size_t n)
+		{
+			for (std::size_t i = 0; i < n; ++i) {
+				if (value >= ranges[i].lo && value < ranges[i].hi) {
+					return &ranges[i];
+				}
+			}
+			return nullptr;
+		}
+
+		struct Look
+		{
+			bool          ok;
+			std::uint64_t rip, rsp;
+			std::uint32_t hits;
+			std::uint64_t stack[kStackHits];
+		};
+
+		struct Busy
+		{
+			DWORD          tid;
+			std::uint64_t  delta;  // 100 ns
+			HANDLE         handle;
+			std::uintptr_t stackLo, stackHi;  // NT_TIB StackLimit, StackBase (0 = not known: no stack read)
+			char           name[64];
+			Look           looks[kLooks];
+		};
+
+		// Thread suspended between SuspendThread and ResumeThread: no allocation, no lock, no log.
+		void TakeLook(Busy& b, const TextRange* ranges, std::size_t nRanges, Look& look)
+		{
+			look.ok = false;
+			look.rip = look.rsp = 0;
+			look.hits = 0;
+			if (SuspendThread(b.handle) == static_cast<DWORD>(-1)) {
+				return;
+			}
+			CONTEXT context;
+			std::memset(&context, 0, sizeof(context));
+			context.ContextFlags = CONTEXT_CONTROL;
+			if (GetThreadContext(b.handle, &context)) {
+				look.ok = true;
+				look.rip = context.Rip;
+				look.rsp = context.Rsp;
+				if (b.stackHi != 0 && look.rsp >= b.stackLo && look.rsp < b.stackHi && (look.rsp & 7) == 0) {
+					const auto*       p = reinterpret_cast<const std::uint64_t*>(look.rsp);
+					const std::size_t words = std::min<std::size_t>((b.stackHi - look.rsp) / 8, kStackWords);
+					for (std::size_t i = 0; i < words && look.hits < kStackHits; ++i) {
+						if (InText(p[i], ranges, nRanges)) {
+							look.stack[look.hits++] = p[i];
+						}
+					}
+				}
+			}
+			ResumeThread(b.handle);
+		}
+
+		// After every thread is resumed.
+		void Where(std::uint64_t address, const TextRange* ranges, std::size_t nRanges, char* out, std::size_t size)
+		{
+			if (const TextRange* r = InText(address, ranges, nRanges)) {
+				std::snprintf(out, size, "%s+%llX", r->name, static_cast<unsigned long long>(address - r->base));
+				return;
+			}
+			HMODULE module = nullptr;
+			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			                       reinterpret_cast<LPCWSTR>(static_cast<std::uintptr_t>(address)), &module) && module) {
+				char        path[MAX_PATH];
+				const DWORD n = GetModuleFileNameA(module, path, MAX_PATH);
+				if (n != 0 && n < MAX_PATH) {
+					const char* slash = std::strrchr(path, '\\');
+					std::snprintf(out, size, "%s+%llX", slash ? slash + 1 : path,
+						static_cast<unsigned long long>(address - reinterpret_cast<std::uintptr_t>(module)));
+					return;
+				}
+			}
+			std::snprintf(out, size, "%llX", static_cast<unsigned long long>(address));
+		}
+
+		struct ThreadBasicInformation  // THREAD_BASIC_INFORMATION (x64)
+		{
+			LONG      exitStatus;
+			void*     teb;
+			void*     process;
+			void*     thread;
+			ULONG_PTR affinity;
+			LONG      priority;
+			LONG      basePriority;
+		};
+		using QueryThreadFn = LONG(WINAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+		using ThreadNameFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+
+		void NameBusyThreads()
+		{
+			const DWORD self = GetCurrentThreadId();
+			std::uint64_t windowMs = 0;
+			if (!g_haveCpuPrev) {
+				g_cpuPrevCount = SampleCpu(g_cpuPrev);
+				g_cpuPrevAt = Clock::now();
+				Sleep(kFirstWindowMs);
+			}
+			const std::size_t nNow = SampleCpu(g_cpuNow);
+			const Clock::time_point at = Clock::now();
+			windowMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(at - g_cpuPrevAt).count());
+
+			Busy        busy[kBusiest]{};
+			std::size_t nBusy = 0;
+			for (std::size_t i = 0; i < nNow; ++i) {
+				const CpuTime& t = g_cpuNow[i];
+				if (t.tid == self) {
+					continue;
+				}
+				std::uint64_t before = 0;
+				for (std::size_t j = 0; j < g_cpuPrevCount; ++j) {
+					if (g_cpuPrev[j].tid == t.tid) {
+						before = g_cpuPrev[j].cpu;
+						break;
+					}
+				}
+				const std::uint64_t delta = t.cpu >= before ? t.cpu - before : 0;
+				std::size_t at2 = nBusy < kBusiest ? nBusy++ : kBusiest;  // where it goes, kBusiest = nowhere yet
+				if (at2 == kBusiest) {
+					if (delta <= busy[kBusiest - 1].delta) {
+						continue;
+					}
+					at2 = kBusiest - 1;
+				}
+				while (at2 > 0 && busy[at2 - 1].delta < delta) {
+					busy[at2] = busy[at2 - 1];
+					--at2;
+				}
+				busy[at2] = Busy{};
+				busy[at2].tid = t.tid;
+				busy[at2].delta = delta;
+			}
+			std::copy(g_cpuNow, g_cpuNow + nNow, g_cpuPrev);
+			g_cpuPrevCount = nNow;
+			g_cpuPrevAt = at;
+			g_haveCpuPrev = true;
+
+			// Before any suspension: module text ranges, handles, names, stack bounds.
+			TextRange   ranges[kTextRanges];
+			std::size_t nRanges = AddText(GetModuleHandleW(nullptr), "Starfield.exe", ranges, 0);
+			HMODULE     own = nullptr;
+			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			                   reinterpret_cast<LPCWSTR>(&NameBusyThreads), &own);
+			nRanges = AddText(own, "marthLootFix.dll", ranges, nRanges);
+			nRanges = AddText(GetModuleHandleW(L"sfse_1_16_244.dll"), "sfse", ranges, nRanges);
+			const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+			const HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+			const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+			const auto    query = ntdll ? reinterpret_cast<QueryThreadFn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryInformationThread"))) : nullptr;
+			auto threadName = kernelbase ? reinterpret_cast<ThreadNameFn>(reinterpret_cast<void*>(GetProcAddress(kernelbase, "GetThreadDescription"))) : nullptr;
+			if (!threadName && kernel32) {
+				threadName = reinterpret_cast<ThreadNameFn>(reinterpret_cast<void*>(GetProcAddress(kernel32, "GetThreadDescription")));
+			}
+			for (std::size_t i = 0; i < nBusy; ++i) {
+				Busy& b = busy[i];
+				std::snprintf(b.name, sizeof(b.name), "?");
+				b.handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, b.tid);
+				if (!b.handle) {
+					continue;
+				}
+				PWSTR wide = nullptr;
+				if (threadName && SUCCEEDED(threadName(b.handle, &wide)) && wide) {
+					if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, b.name, static_cast<int>(sizeof(b.name)), nullptr, nullptr) == 0 || b.name[0] == 0) {
+						std::snprintf(b.name, sizeof(b.name), "?");
+					}
+					LocalFree(wide);
+				}
+				ThreadBasicInformation info{};
+				if (query && query(b.handle, 0, &info, sizeof(info), nullptr) >= 0 && info.teb) {
+					const auto* tib = static_cast<const NT_TIB*>(info.teb);
+					b.stackHi = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+					b.stackLo = reinterpret_cast<std::uintptr_t>(tib->StackLimit);
+				}
+			}
+
+			// The looks: one thread suspended at a time, nothing else done meanwhile.
+			for (std::uint32_t k = 0; k < kLooks; ++k) {
+				if (k != 0) {
+					Sleep(kLookGapMs);
+				}
+				for (std::size_t i = 0; i < nBusy; ++i) {
+					if (busy[i].handle) {
+						TakeLook(busy[i], ranges, nRanges, busy[i].looks[k]);
+					}
+				}
+			}
+
+			const std::uint64_t other = g_task.other.load(std::memory_order_relaxed);
+			Out("STALL threads: %zu in the process, the %zu busiest over %llu ms (main thread %lu not sampled); SFSE task calls on other threads "
+			    "since the previous STALL sample (the first: since the start) %llu",
+				nNow, nBusy, static_cast<unsigned long long>(windowMs), static_cast<unsigned long>(self), static_cast<unsigned long long>(other - g_otherPrev));
+			g_otherPrev = other;
+			for (std::size_t i = 0; i < nBusy; ++i) {
+				Busy& b = busy[i];
+				for (std::uint32_t k = 0; k < kLooks; ++k) {
+					const Look& look = b.looks[k];
+					char rip[96] = "-";
+					char stack[kStackHits * 40 + 1] = "";
+					if (look.ok) {
+						Where(look.rip, ranges, nRanges, rip, sizeof(rip));
+						std::size_t used = 0;
+						for (std::uint32_t h = 0; h < look.hits && used < sizeof(stack) - 1; ++h) {
+							char one[96];
+							Where(look.stack[h], ranges, nRanges, one, sizeof(one));
+							const int w = std::snprintf(stack + used, sizeof(stack) - used, "%s%s", h ? " " : "", one);
+							used += w > 0 ? static_cast<std::size_t>(w) : 0;
+						}
+					}
+					Out("STALL thread %lu name=\"%s\" cpu+%llu ms look=%u/%u rip=%s rsp=%llX stack=%s%s", static_cast<unsigned long>(b.tid), b.name,
+						static_cast<unsigned long long>(b.delta / 10000), k + 1, kLooks, rip, static_cast<unsigned long long>(look.rsp),
+						look.ok ? (look.hits ? stack : "(none)") : "(no context)", b.handle ? "" : " (not opened)");
+				}
+				if (b.handle) {
+					CloseHandle(b.handle);
+				}
+			}
+		}
+	}
+
 	void OnTaskCall()
 	{
 		g_task.calls.fetch_add(1, std::memory_order_relaxed);
@@ -1030,6 +1340,7 @@ namespace swl::selftest
 			static_cast<unsigned long long>(g_task.atSeat.load(std::memory_order_relaxed) - g_tickTaskAtSeat),
 			static_cast<unsigned long long>(g_task.away.load(std::memory_order_relaxed) - g_tickTaskAway), requests,
 			static_cast<unsigned long long>(opStart));
+		NameBusyThreads();  // fix round "run 8: two job threads spin in the load"
 	}
 
 	void InSeatOriginal(bool inside) { g_inSeat.store(inside, std::memory_order_relaxed); }
