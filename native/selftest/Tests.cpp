@@ -486,13 +486,25 @@ namespace swl::selftest
 						return;
 					}
 					c.Check("unequipall.cache", cache == 0x18, Hex2(cache), "18");
-					const std::string id = Id8(c.body), want = "mask " + id + " " + Hex2(c.mask) + "->18 by=engine";
-					std::string       line;
-					const bool        seen = SawLine(c.mark, want, nullptr, &line);
-					if (!seen && !SawLine(c.mark, "mask " + id + " ", nullptr, &line)) {
-						SawLine(c.mark, "repair " + id + " ", nullptr, &line);
+					const std::uint32_t life = LifeOf(actor);
+					const std::string   id = Id8(c.body);
+					std::string         line;
+					if (life == 1) {
+						// Run 3: the body was still dying (life 1) here. The repair job keeps S5's request while the body is
+						// dying (MaskFix.cpp RunRepairJob) and writes "mask ... by=engine" only once it finds the body past
+						// dying with the cache already right; the cache of 18 above is the engine's own store of S5's value.
+						// So no line can be there yet; what holds is that the mod wrote nothing to this cache.
+						const bool wrote = SawLine(c.mark, "repair " + id + " ", nullptr, &line) || SawLine(c.mark, "mask " + id + " ", nullptr, &line);
+						c.Check("engine.line", !wrote, wrote ? line : "none (life 1: the repair job waits)", "no mask or repair line while dying");
+					} else {
+						const std::string want = "mask " + id + " " + Hex2(c.mask) + "->18 by=engine";
+						const bool        seen = SawLine(c.mark, want, nullptr, &line);
+						if (!seen && !SawLine(c.mark, "mask " + id + " ", nullptr, &line)) {
+							SawLine(c.mark, "repair " + id + " ", nullptr, &line);
+						}
+						c.Check("engine.line", seen, line.empty() ? "none" : line, want);
 					}
-					c.Check("engine.line", seen, line.empty() ? "none" : line, want);
+					c.Step("unequipall life=%u", life);
 					c.mark = LineMark();
 					Select(c.body);
 					Console("equipitem %X", c.form);
