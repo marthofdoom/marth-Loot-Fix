@@ -19,31 +19,49 @@ namespace swl::selftest
 		};
 		std::vector<Taken> g_taken;
 
-		bool g_toggled = false;  // tgm, tcai and tdetect are toggled once (odd count = on)
+		bool g_toggled = false;   // tgm, tcai and tdetect are toggled once (odd count = on)
+		bool g_selected = false;  // a prid ran
 	}
 
 	bool Spawn(std::uint32_t base, std::uint32_t& id, std::string& why)
 	{
 		id = 0;
+		const std::vector<std::uint32_t> before = LastCreated();
 		Console("player.placeatme %X 1", base);
-		std::uint32_t       handle = 0;
-		const std::uint32_t count = LastCreated(handle);
-		if (count != 1) {
-			why = "placeatme made " + Num(count) + " references, not 1";
+		const std::vector<std::uint32_t> list = LastCreated();
+		if (list == before) {
+			why = "the last-created list did not change (" + Num(list.size()) + " handles): placeatme did not run";
 			return false;
 		}
+		// The list is this line's own (PlaceAtMe cleared it): every dynamic actor in it is ours to remove.
 		std::uint32_t made = 0;
 		std::uint8_t  type = 0;
-		if (!ResolveRef(handle, made, type)) {
+		bool          single = false;
+		for (const std::uint32_t handle : list) {
+			std::uint32_t one = 0;
+			std::uint8_t  oneType = 0;
+			if (!ResolveRef(handle, one, oneType)) {
+				continue;
+			}
+			made = one;
+			type = oneType;
+			single = list.size() == 1;
+			if (oneType == game::kType_Actor && one >= 0xFF000000u && one != kPlayerId &&
+			    std::find(g_registry.begin(), g_registry.end(), one) == g_registry.end()) {
+				g_registry.push_back(one);
+			}
+		}
+		if (list.size() != 1) {
+			why = "placeatme made " + Num(list.size()) + " references, not 1";
+			return false;
+		}
+		if (!single) {
 			why = "the new handle did not resolve";
 			return false;
 		}
 		if (type != game::kType_Actor || made < 0xFF000000u) {
 			why = "the new reference " + Hex8(made) + " is not a dynamic actor (type " + Hex2(type) + ")";
 			return false;
-		}
-		if (std::find(g_registry.begin(), g_registry.end(), made) == g_registry.end()) {
-			g_registry.push_back(made);
 		}
 		id = made;
 		return true;
@@ -61,7 +79,11 @@ namespace swl::selftest
 		return actor;
 	}
 
-	void Select(std::uint32_t id) { Console("prid %08X", id); }
+	void Select(std::uint32_t id)
+	{
+		g_selected = true;
+		Console("prid %08X", id);
+	}
 
 	void Kill(std::uint32_t id)
 	{
@@ -92,6 +114,15 @@ namespace swl::selftest
 
 	std::uint32_t Cleanup()
 	{
+		if (g_taken.empty() && g_registry.empty() && !g_toggled && !g_selected) {
+			return 0;  // the run changed nothing: no console line
+		}
+		if (!OnMainThread()) {
+			const auto left = static_cast<std::uint32_t>(g_registry.size());
+			Out("cleanup refused: not on the main thread; %u actors, %zu taken forms and the toggles (%d) are left as they are", left, g_taken.size(),
+				g_toggled);
+			return left;
+		}
 		for (const Taken& t : g_taken) {
 			if (t.count) {
 				Console("player.removeitem %X %u", t.form, t.count);
@@ -113,6 +144,7 @@ namespace swl::selftest
 			ToggleWorld();
 		}
 		Select(kPlayerId);
+		g_selected = false;
 		return left;
 	}
 }

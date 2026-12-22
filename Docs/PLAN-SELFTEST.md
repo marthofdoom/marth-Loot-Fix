@@ -628,7 +628,7 @@ The coordinator reads `grep '\[selftest\]'` and, for detail, the mod's
 own check lines between a test's `BEGIN` and `ROW`.
 
 ```
-[selftest] RUN start build=<version>-dev-selftest tests=<n> home=<cell> away=<cell> esm=<0|1> probe=<0|1>
+[selftest] RUN start build=<version>-dev-selftest tests=<n> home=<cell> away=<cell> esm=<0|1> probe=<0|1> (DEV BUILD — never ship)
 [selftest] BEGIN T05 hidden.suit frame=<n>
 [selftest] STEP T05 spawn id=FF00xxxx base=0005432B
 [selftest] STEP T05 staged route=<place|av|force> mask=18 frames=<n>
@@ -647,7 +647,8 @@ own check lines between a test's `BEGIN` and `ROW`.
 `FACT` keys, one line each:
 
 ```
-FACT death id=<id> life1.frames=<n> worn.frame=<n> worn.life=<1|2>
+FACT death id=<id> life1.frames=<n> worn.before=<0|1> worn.frame=<n|none> worn.life=<1|2|none>
+FACT loot.order cache=<hex> ... literal=07 0E 1C 18 18 held=<0|1>
 FACT dying n=<count> min=<n> max=<n>
 FACT unconscious life=<n>
 FACT bleedout life=<n>

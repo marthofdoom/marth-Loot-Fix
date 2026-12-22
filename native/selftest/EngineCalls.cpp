@@ -116,6 +116,10 @@ namespace swl::selftest
 		va_start(arguments, format);
 		std::vsnprintf(line, sizeof(line), format, arguments);
 		va_end(arguments);
+		if (!OnMainThread()) {
+			Out("CMD refused, not on the main thread: %s", line);
+			return;
+		}
 		Out("CMD %s", line);
 		g_calls.execute(*g_calls.console, "%s", line);  // the line itself is never the format (3.2)
 	}
@@ -134,12 +138,19 @@ namespace swl::selftest
 		return result.found;
 	}
 
-	std::uint32_t LastCreated(std::uint32_t& lastHandle)
+	std::vector<std::uint32_t> LastCreated()
 	{
-		const std::uint32_t  count = *g_calls.lastCount;
-		const std::uint32_t* handles = *g_calls.lastHandles;
-		lastHandle = count && handles ? handles[count - 1] : 0;
-		return count;
+		constexpr std::uint32_t kMost = 256;  // a guard only: one placeatme of 1 makes one
+		const std::uint32_t     count = *g_calls.lastCount;
+		const std::uint32_t*    handles = *g_calls.lastHandles;
+		std::vector<std::uint32_t> list;
+		for (std::uint32_t i = 0; handles && i < count && i < kMost; ++i) {
+			list.push_back(handles[i]);
+		}
+		if (count > kMost) {
+			list.push_back(0);  // never equal to a list read before, never resolves
+		}
+		return list;
 	}
 
 	bool          OnMainThread() { return GetCurrentThreadId() == *g_calls.mainThread; }

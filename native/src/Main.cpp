@@ -403,6 +403,9 @@ namespace
 				reason = "a seat or an engine range changed after this plugin loaded, see the REFUSED line above";
 			}
 		}
+#ifdef LOOTFIX_DEV_SELFTEST
+		selftest::VerifyAgain(g_state.library, g_state.image);
+#endif
 		FreeLibrary_();
 		if (reason) {
 			Loud(reason);
@@ -475,6 +478,9 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 	log::Line("%s %s, SFSE %08X", LOOTFIX_PLUGIN_NAME, LOOTFIX_VERSION_TEXT, sfse->sfseVersion);
 	log::Line("game version %u.%u.%u.%u (%08X), built for %u.%u.%u.%u", game >> 24, (game >> 16) & 0xFF, (game >> 4) & 0xFFF, game & 0xF, game,
 		kGameVersion[0], kGameVersion[1], kGameVersion[2], kGameVersion[3]);
+#ifdef LOOTFIX_DEV_SELFTEST
+	log::Line("!!!! DEV BUILD — never ship: this is the self-test DLL, not the release");
+#endif
 	ReadSettings();
 #ifdef LOOTFIX_DEV_SELFTEST
 	if (selftest::ReadIni(GameFolder())) {

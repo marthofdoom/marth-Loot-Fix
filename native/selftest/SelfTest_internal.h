@@ -20,14 +20,16 @@ namespace swl::selftest
 	void ResolveEngine(std::uintptr_t imageBase);
 
 	// One console line, as Debug.ExecuteConsole runs it (0x20034FE): (console object, "%s", line). Logged first.
+	// Off the main thread the executor is never called (the line is logged as refused).
 	void Console(const char* format, ...);
 
 	// The reference a handle names, through LookupRefHandle with our own functor: the same two tests the engine's
 	// functor makes (0x2B7070: [object + 0x24] == handle, reference count not 0). Copies id and form type, keeps nothing.
 	bool ResolveRef(std::uint32_t handle, std::uint32_t& id, std::uint8_t& type);
 
-	// The last-created list of PlaceAtMe (0xC2B3B0 fills it, PickLastRef reads it): its count, and the last handle.
-	std::uint32_t LastCreated(std::uint32_t& lastHandle);
+	// The last-created list of PlaceAtMe, copied (0xC2B3B0 clears it at its entry, 0xC2B431 to 0xC2B456, then fills
+	// it; PickLastRef reads it). A console line that fails before PlaceAtMe runs leaves the old list in place.
+	std::vector<std::uint32_t> LastCreated();
 
 	bool          OnMainThread();         // GetCurrentThreadId() == the main thread global (3.4)
 	std::uint32_t MainThreadGlobal();
@@ -84,8 +86,10 @@ namespace swl::selftest
 
 	// ---------------------------------------------------------------- fixtures (Fixtures.cpp)
 
-	// player.placeatme <base> 1; then the last-created list must hold one handle naming an actor of id >= 0xFF000000,
-	// which enters the registry. Else false and `why`.
+	// player.placeatme <base> 1; the last-created list must differ from the one read before the line (else it is
+	// stale and nothing enters the registry). Every handle of the new list that names a dynamic actor (id >=
+	// 0xFF000000, not the player) enters the registry, so Cleanup removes it; true only when the list holds exactly
+	// one handle and it is such an actor. Else false and `why`.
 	bool Spawn(std::uint32_t base, std::uint32_t& id, std::string& why);
 
 	// The actor of a registry id, looked up again: in the registry, form type 0x4B, not the player. Else null.
@@ -101,7 +105,8 @@ namespace swl::selftest
 	void ToggleWorld();
 
 	// The one exit path's undo (2.2): taken items out of the player, every fixture disabled and marked for deletion,
-	// the toggles back, the selection on the player. Returns the ids that no longer resolved.
+	// the toggles back, the selection on the player. No console line at all when the run changed nothing, and none
+	// off the main thread. Returns the ids that were not removed.
 	std::uint32_t Cleanup();
 
 	std::uint32_t FixtureCount();
@@ -127,6 +132,10 @@ namespace swl::selftest
 	std::uint64_t LineMark();
 	// A line since `mark` that starts with `start` and, when given, contains `contains`. Copies it to `got`.
 	bool SawLine(std::uint64_t mark, const std::string& start, const char* contains = nullptr, std::string* got = nullptr);
+
+	// Lines the run may have missed: the mod's log dropped a line past its size cap (OnLogDropped), or SawLine was
+	// asked about lines already gone from the ring. Only grows. A test that would FAIL while it grew is INVALID.
+	std::uint64_t LostLines();
 
 	struct DyingStats
 	{
@@ -172,6 +181,9 @@ namespace swl::selftest
 		std::uint64_t wornFrame = 0;
 		std::uint32_t wornLife = 0;
 		std::uint64_t killFrame = 0;
+		bool          wornBefore = false;  // body apparel worn just before the kill
+		bool          wornPrev = false;    // body apparel worn at the last sample
+		std::uint64_t lost = 0;            // LostLines() when the test began
 		std::uint32_t count = 0;
 		std::uint32_t playerBefore = 0;
 		bool          flag = false;
@@ -204,6 +216,7 @@ namespace swl::selftest
 	{
 		bool verified = false;   // VerifySeats passed
 		bool installed = false;  // the mod's seats are in
+		bool rechecked = false;  // VerifyAgain found the table unchanged after data load
 	};
 	extern RunFlags g_flags;
 }

@@ -17,6 +17,7 @@ namespace swl::selftest
 
 		char          g_lines[kLines][kLineBytes];
 		std::uint64_t g_next = 0;  // number of the next line
+		std::uint64_t g_lost = 0;  // see LostLines
 		DyingStats    g_dying;
 		std::vector<Row> g_rows;
 
@@ -57,11 +58,17 @@ namespace swl::selftest
 		}
 	}
 
+	void OnLogDropped() { ++g_lost; }
+
+	std::uint64_t LostLines() { return g_lost; }
+
 	std::uint64_t LineMark() { return g_next; }
 
 	bool SawLine(std::uint64_t mark, const std::string& start, const char* contains, std::string* got)
 	{
-		const std::uint64_t first = g_next > kLines && mark < g_next - kLines ? g_next - kLines : mark;
+		const bool          gone = g_next > kLines && mark < g_next - kLines;
+		const std::uint64_t first = gone ? g_next - kLines : mark;
+		g_lost += gone ? 1u : 0u;
 		for (std::uint64_t i = first; i < g_next; ++i) {
 			const char* line = g_lines[i % kLines];
 			if (std::strncmp(line, start.c_str(), start.size()) == 0 && (!contains || std::strstr(line, contains))) {
@@ -121,6 +128,10 @@ namespace swl::selftest
 		done = true;
 		result = r;
 		reason = why;
+		if (r == Result::Fail && LostLines() != lost) {
+			result = Result::Invalid;  // the verdict may rest on lines the run never saw
+			reason = "log lines lost (" + Num(LostLines() - lost) + "): " + why;
+		}
 	}
 
 	void Ctx::EndByChecks(const std::string& why)

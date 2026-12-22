@@ -62,33 +62,51 @@ namespace swl::selftest
 			c.wornFrame = 0;
 			c.wornLife = 0;
 			c.flag = false;
+			void* const living = Fixture(c.body);
+			c.wornBefore = living && WornWith(Snap(living, false), kMask_Body);
+			c.wornPrev = c.wornBefore;
 			Kill(c.body);
 			void* const actor = Fixture(c.body);  // the kill ran inside the call on the main thread (4.3)
 			c.Step("kill frame=%llu life=%u mask=%s", static_cast<unsigned long long>(c.frame), actor ? LifeOf(actor) : 99u, Hex2(c.mask).c_str());
 		}
 
-		// One frame after a kill: the facts of 6 ("FACT death"). True once the clothes job wrote its line for the body,
-		// or kSettleFrames passed.
+		// One frame after a kill: the facts of 6 ("FACT death"). worn.frame is the first not-worn -> worn change of body
+		// apparel (apparel already worn at the kill is no such change). True once the clothes job wrote its line for the
+		// body, or kSettleFrames passed.
 		bool SampleDeath(Ctx& c, void* actor)
 		{
 			const std::uint32_t life = LifeOf(actor);
 			c.life1 += life == 1 ? 1u : 0u;
-			if (!c.flag && WornWith(Snap(actor, false), kMask_Body)) {
+			const bool worn = WornWith(Snap(actor, false), kMask_Body) != nullptr;
+			if (!c.flag && worn && !c.wornPrev) {
 				c.flag = true;
 				c.wornFrame = c.frame - c.killFrame;
 				c.wornLife = life;
 			}
+			c.wornPrev = worn;
 			return SawLine(c.mark, "clothes " + Id8(c.body) + " ") || c.In() >= kSettleFrames;
 		}
 
 		void FactDeath(const Ctx& c)
 		{
 			if (c.flag) {
-				Out("FACT death id=%08X life1.frames=%u worn.frame=%llu worn.life=%u", c.body, c.life1, static_cast<unsigned long long>(c.wornFrame),
-					c.wornLife);
+				Out("FACT death id=%08X life1.frames=%u worn.before=%d worn.frame=%llu worn.life=%u", c.body, c.life1, c.wornBefore,
+					static_cast<unsigned long long>(c.wornFrame), c.wornLife);
 			} else {
-				Out("FACT death id=%08X life1.frames=%u worn.frame=none worn.life=none", c.body, c.life1);
+				Out("FACT death id=%08X life1.frames=%u worn.before=%d worn.frame=none worn.life=none", c.body, c.life1, c.wornBefore);
 			}
+		}
+
+		// After the death settled: a kill that did not take is staging, not a verdict. True when it ended the test.
+		bool KillDidNotTake(Ctx& c, void* actor)
+		{
+			const std::uint32_t life = LifeOf(actor);
+			if (IsDeadState(life)) {
+				return false;
+			}
+			FactDeath(c);
+			c.End(Result::Invalid, "kill did not take (life " + Num(life) + ")");
+			return true;
 		}
 
 		void* BodyOr(Ctx& c, Result r, const char* why)
@@ -185,6 +203,9 @@ namespace swl::selftest
 				SampleDeath(c, actor);
 				return;
 			}
+			if (KillDidNotTake(c, actor)) {
+				return;
+			}
 			const Snapshot    after = Snap(actor, true);
 			const std::string id = Id8(c.body);
 			std::string       line;
@@ -245,6 +266,14 @@ namespace swl::selftest
 			return false;
 		}
 
+		// The plan's literal sequence (suit, helmet, pack, clothes taken from a body that wore all four). Not graded:
+		// the checks use RuleForTheDead for the set actually worn.
+		void FactSequence(const Ctx& c)
+		{
+			static constexpr char kLiteral[] = "07 0E 1C 18 18";
+			Out("FACT loot.order cache=%s literal=%s held=%d", c.text.c_str(), kLiteral, c.text == kLiteral);
+		}
+
 		void T03(Ctx& c)
 		{
 			if (c.phase == 0) {
@@ -285,11 +314,16 @@ namespace swl::selftest
 				std::uint32_t count = 0;
 				const Take    t = TakeItem(actor, c.form, Player(), count);
 				c.Step("take item=%08X worn=%d %s count=%u", c.form, c.flag, TakeName(t), count);
+				if (t == Take::NoHandle) {
+					c.End(Result::Invalid, "take: the engine gave no stack handle");  // engine side, not the mod's
+					return;
+				}
 				if (t != Take::Taken) {
 					c.Check((n + "taken").c_str(), false, TakeName(t), "taken");
 					if (++c.step < c.order.size()) {
 						c.To(1);
 					} else {
+						FactSequence(c);
 						c.EndByChecks("cache " + c.text);
 					}
 					return;
@@ -331,6 +365,7 @@ namespace swl::selftest
 			if (++c.step < c.order.size()) {
 				c.To(1);
 			} else {
+				FactSequence(c);
 				c.EndByChecks("cache " + c.text);
 			}
 		}
@@ -369,6 +404,9 @@ namespace swl::selftest
 				{
 					if (c.In() < kAfterSettle) {
 						SampleDeath(c, actor);
+						return;
+					}
+					if (KillDidNotTake(c, actor)) {
 						return;
 					}
 					FactDeath(c);

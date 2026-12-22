@@ -102,7 +102,9 @@ namespace swl::selftest
 				if (key == "brun") {
 					ini.run = value == "1";
 				} else if (key == "istartframes") {
-					ini.startFrames = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+					// At least 1: 0 or garbage would start the run before the player is in the world.
+					const unsigned long frames = std::strtoul(value.c_str(), nullptr, 10);
+					ini.startFrames = frames < 1 ? 1u : frames > 0xFFFFFFu ? 0xFFFFFFu : static_cast<std::uint32_t>(frames);
 				} else if (key == "shomecell" && !value.empty()) {
 					ini.home = value;
 				} else if (key == "sawaycell" && !value.empty()) {
@@ -189,6 +191,7 @@ namespace swl::selftest
 			g_ctx.name = t.name;
 			g_ctx.frame = g_frame;
 			g_ctx.phaseFrame = g_frame;
+			g_ctx.lost = LostLines();
 			Out("BEGIN %s %s frame=%llu", t.id, t.name, static_cast<unsigned long long>(g_frame));
 		}
 
@@ -216,11 +219,15 @@ namespace swl::selftest
 
 		void Start()
 		{
+			if (!PlayerInWorld()) {
+				g_inWorld = 0;  // stays armed
+				return;
+			}
 			g_state = State::Running;
 			g_start = Clock::now();
 			g_index = 0;
 			g_worldSet = false;
-			Out("RUN start build=%s tests=%zu home=%s away=%s probe=0", LOOTFIX_VERSION_TEXT, g_plan.size() + g_notBuilt.size(), g_ini.home.c_str(),
+			Out("RUN start build=%s tests=%zu home=%s away=%s probe=0 (DEV BUILD — never ship)", LOOTFIX_VERSION_TEXT, g_plan.size() + g_notBuilt.size(), g_ini.home.c_str(),
 				g_ini.away.c_str());
 			Out("this run spawns and kills actors next to the player and toggles tgm, tcai and tdetect: a test profile only, never a played save");
 			Begin();
@@ -252,13 +259,42 @@ namespace swl::selftest
 		Out("table: %u functions and globals and %u ranges verified", static_cast<std::uint32_t>(kStCount), static_cast<std::uint32_t>(kStRangeCount));
 	}
 
+	void VerifyAgain(const AddressLibrary& library, const ImageView& image)
+	{
+		g_flags.rechecked = false;
+		if (!g_flags.verified) {
+			return;
+		}
+		std::uint32_t bad = 0;
+		char          line[400];
+		for (const Seat& seat : kStSeats) {
+			if (seat.kind == Kind::CheckCode && !VerifySeat(seat, library, image, line, sizeof(line))) {
+				++bad;
+				Out("seat %s", line);  // only failures, as the mod's own check after data load
+			}
+		}
+		for (const Range& range : kStRanges) {
+			if (!VerifyRange(range, library, image, line, sizeof(line))) {
+				++bad;
+				Out("%s", line);
+			}
+		}
+		if (bad) {
+			g_flags.verified = false;
+			Out("table: %u rows changed after data load: the self-test is off, the mod is not affected", bad);
+			return;
+		}
+		g_flags.rechecked = true;
+		Out("table: checked again after data load, functions and %u ranges unchanged", static_cast<std::uint32_t>(kStRangeCount));
+	}
+
 	bool ReadIni(const std::wstring& gameFolder)
 	{
 		g_ini = Ini{};
 		g_state = State::Off;
 		g_flags = RunFlags{};
 		const std::wstring path = gameFolder + L"Data\\SFSE\\Plugins\\marthLootFix.selftest.ini";
-		Out("DEV SELF-TEST BUILD (%s): never ship this DLL", LOOTFIX_VERSION_TEXT);
+		Out("DEV BUILD — never ship: self-test DLL %s", LOOTFIX_VERSION_TEXT);
 		std::ifstream in(path.c_str());
 		if (!in) {
 			Out("ini: %ls not found: no run", path.c_str());
@@ -294,6 +330,11 @@ namespace swl::selftest
 		}
 		if (!installed) {
 			Out("RUN not started: the mod is not installed (see the OFF line)");
+			g_state = State::Done;
+			return;
+		}
+		if (!g_flags.rechecked) {
+			Out("RUN not started: the self-test table was not checked again after data load");
 			g_state = State::Done;
 			return;
 		}

@@ -207,6 +207,9 @@ if [ "$DEV" = 1 ]; then
 	grep -q '\[selftest\] table: 11 functions and globals and 10 ranges verified' "$OUT/loadtest-dev.log" \
 		|| { echo "FAIL the dev DLL did not verify its self-test table at load"; grep selftest "$OUT/loadtest-dev.log" | head; exit 1; }
 	grep -q '\[selftest\] ini: .* not found: no run' "$OUT/loadtest-dev.log" || { echo "FAIL the dev DLL did not report its trigger file"; exit 1; }
+	grep -q '\[selftest\] table: checked again after data load, functions and 10 ranges unchanged' "$OUT/loadtest-dev.log" \
+		|| { echo "FAIL the dev DLL did not check its self-test table again after data load"; exit 1; }
+	grep -q '!!!! DEV BUILD — never ship' "$OUT/loadtest-dev.log" || { echo "FAIL the dev DLL's log does not say DEV BUILD"; exit 1; }
 	echo "ok   dev DLL: self-test table verified against the loaded exe, no trigger file, no run"
 	dll_check "$OUT/msvc-dev/marthLootFix.dll" "$OUT/dll-dev.txt"
 fi

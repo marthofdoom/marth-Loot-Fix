@@ -60,6 +60,9 @@ namespace swl::log
 	void Line(const char* format, ...)
 	{
 		if (g_file == INVALID_HANDLE_VALUE || g_written > kMaxBytes) {
+#ifdef LOOTFIX_DEV_SELFTEST
+			selftest::OnLogDropped();
+#endif
 			return;
 		}
 		char       text[1024];
