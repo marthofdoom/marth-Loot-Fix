@@ -54,11 +54,9 @@ If the log says `marth Loot Fix is OFF`, the line names the reason, and the game
 
 A missing key keeps its default. No setting hides or refuses worn gear that the body shows.
 
-## Optional: lower sell price of gear
-`marthLootFix-SellPrice.esm` is an optional extra plugin, not installed by default.
-With it, armour and clothing sell for a quarter of the usual price. Weapons and other items keep their price.
-Enable it only if money piles up. The DLL finds it by file name and gives the player its perk once the game is loaded.
-Without the file nothing about prices changes.
+## Prices
+Prices are vanilla. An optional plugin to lower the sell price of gear was tried and left out of v1:
+the game's price calculation does not see which item is sold, so it could not single out gear.
 
 ## Known limits
 - Bodies from before the mod are not specially handled. Everything above is for deaths that happen with the mod installed.
