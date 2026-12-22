@@ -749,3 +749,34 @@ digits, as in the mod's own lines.
 About 2,000 lines, of which about 70 are `#ifdef` lines in the plugin
 sources. ST-A alone already answers R1, R2, R3 and the equip timing.
 ST-E (part flags, 7.3 item 1) is a later plan of its own.
+
+---
+
+## 13. How to run (stage ST-A is built: T00 to T04)
+
+1. **Build.** `native/build.sh` (the usual `MSVC_BIN`, `SF_EXE`, `SF_LIB`) builds the release DLL in
+   `native/build/msvc/` and the dev DLL in `native/build/msvc-dev/` (`LOOTFIX_DEV_SELFTEST=0` skips the dev one).
+   Add `LOOTFIX_RELEASE_BASE=<commit>` to also prove the release translation units token-identical to that commit.
+   **Never ship the dev DLL.** Its first log line says `1.0.0-dev-selftest`.
+2. **Install in the test profile only.** Put the dev `marthLootFix.dll` in `Data/SFSE/Plugins/` in place of the
+   release one, and next to it the trigger file `marthLootFix.selftest.ini`:
+
+   ```ini
+   bRun=1
+   ; frames the player must be in the world before the run starts (default 600)
+   iStartFrames=600
+   ; empty = all built tests; a partial list must keep T01 before T02 before T03 (T00 always runs)
+   sTests=
+   ```
+
+   `sHomeCell`, `sAwayCell` and `bProbeProcessFree` are read and logged but not used yet (ST-C, ST-D).
+   The shipped `marthLootFix.ini` is not touched; a run forces `bLogChecks` on for that session.
+3. **Start.** New game, `coc QASmoke`, then leave the game alone (no menus). The run starts by itself once the player
+   has been in the world for `iStartFrames` frames, spawns and kills its own pirates next to the player, and cleans
+   up. ST-A takes one to two minutes; the watchdog ends any run after 10 minutes.
+4. **Read the result** in `Documents/My Games/Starfield/SFSE/Logs/marthLootFix.log`:
+   `grep '\[selftest\]' marthLootFix.log`. The PASS/FAIL table follows `[selftest] ==== SUMMARY ====`, then
+   `TOTAL pass=.. fail=.. invalid=.. skip=..` and `RUN end cleanup=ok`. On a FAIL read that test's
+   `CHECK ... BAD got=.. want=..` lines first (between its `BEGIN` and `ROW`); the mod's own check lines in the same
+   stretch show what the mod did. A dev DLL with no trigger file logs `ini: ... not found: no run` and does nothing else.
+5. **Afterwards** remove the trigger file and put the release DLL back. Do not keep a save made during a run.

@@ -1,0 +1,166 @@
+#include "SelfTest.h"
+#include "SelfTest_internal.h"
+
+#include "Log.h"
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace swl::selftest
+{
+	namespace
+	{
+		constexpr std::size_t kLines = 1024;
+		constexpr std::size_t kLineBytes = 240;
+
+		char          g_lines[kLines][kLineBytes];
+		std::uint64_t g_next = 0;  // number of the next line
+		DyingStats    g_dying;
+		std::vector<Row> g_rows;
+
+		constexpr char kPrefix[] = "[selftest] ";
+
+		void NoteDying(const char* line)
+		{
+			// "dying <8 hex> life1=<n> frames" (Clothes.cpp)
+			char*                    end = nullptr;
+			const char* const        id = line + 6;
+			std::strtoul(id, &end, 16);
+			char*                    tail = nullptr;
+			const bool               exact = end == id + 8 && std::strncmp(end, " life1=", 7) == 0;
+			const unsigned long      frames = exact ? std::strtoul(end + 7, &tail, 10) : 0;
+			if (exact && tail && std::strcmp(tail, " frames") == 0) {
+				const auto f = static_cast<std::uint32_t>(frames);
+				g_dying.min = g_dying.n == 0 || f < g_dying.min ? f : g_dying.min;
+				g_dying.max = g_dying.n == 0 || f > g_dying.max ? f : g_dying.max;
+				++g_dying.n;
+			} else if (std::strstr(line, " life1>=")) {
+				++g_dying.open;
+			}
+		}
+	}
+
+	void OnLogLine(const char* text, int length)
+	{
+		if (length <= 0 || std::strncmp(text, kPrefix, sizeof(kPrefix) - 1) == 0) {
+			return;  // the self-test's own lines are not the mod's
+		}
+		char* const       slot = g_lines[g_next % kLines];
+		const std::size_t n = static_cast<std::size_t>(length) < kLineBytes - 1 ? static_cast<std::size_t>(length) : kLineBytes - 1;
+		std::memcpy(slot, text, n);
+		slot[n] = 0;
+		++g_next;
+		if (std::strncmp(slot, "dying ", 6) == 0) {
+			NoteDying(slot);
+		}
+	}
+
+	std::uint64_t LineMark() { return g_next; }
+
+	bool SawLine(std::uint64_t mark, const std::string& start, const char* contains, std::string* got)
+	{
+		const std::uint64_t first = g_next > kLines && mark < g_next - kLines ? g_next - kLines : mark;
+		for (std::uint64_t i = first; i < g_next; ++i) {
+			const char* line = g_lines[i % kLines];
+			if (std::strncmp(line, start.c_str(), start.size()) == 0 && (!contains || std::strstr(line, contains))) {
+				if (got) {
+					*got = line;
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+
+	const DyingStats& Dying() { return g_dying; }
+
+	void Out(const char* format, ...)
+	{
+		char    text[900];
+		va_list arguments;
+		va_start(arguments, format);
+		std::vsnprintf(text, sizeof(text), format, arguments);
+		va_end(arguments);
+		log::Line("%s%s", kPrefix, text);
+	}
+
+	std::string Hex2(std::uint32_t v)
+	{
+		char text[16];
+		std::snprintf(text, sizeof(text), "%02X", v);
+		return text;
+	}
+
+	std::string Hex8(std::uint32_t v)
+	{
+		char text[16];
+		std::snprintf(text, sizeof(text), "%08X", v);
+		return text;
+	}
+
+	std::string Num(std::uint64_t v) { return std::to_string(v); }
+
+	const char* ResultName(Result r)
+	{
+		switch (r) {
+		case Result::Pass: return "PASS";
+		case Result::Fail: return "FAIL";
+		case Result::Invalid: return "INVALID";
+		case Result::Skip: return "SKIP";
+		}
+		return "?";
+	}
+
+	void Ctx::End(Result r, const std::string& why)
+	{
+		if (done) {
+			return;
+		}
+		done = true;
+		result = r;
+		reason = why;
+	}
+
+	void Ctx::EndByChecks(const std::string& why)
+	{
+		End(bad == 0 ? Result::Pass : Result::Fail, bad == 0 ? why : Num(bad) + " check(s) BAD" + (why.empty() ? "" : ", " + why));
+	}
+
+	bool Ctx::Check(const char* what, bool ok, const std::string& got, const std::string& want)
+	{
+		Out("CHECK %s %s %s got=%s want=%s", id, what, ok ? "ok" : "BAD", got.c_str(), want.c_str());
+		bad += ok ? 0 : 1;
+		return ok;
+	}
+
+	void Ctx::Step(const char* format, ...)
+	{
+		char    buffer[600];
+		va_list arguments;
+		va_start(arguments, format);
+		std::vsnprintf(buffer, sizeof(buffer), format, arguments);
+		va_end(arguments);
+		Out("STEP %s %s", id, buffer);
+	}
+
+	void AddRow(const char* id, const char* name, Result result, const std::string& reason)
+	{
+		g_rows.push_back({ id, name, result, reason });
+		Out("ROW %s %s %s reason=\"%s\"", id, name, ResultName(result), reason.c_str());
+	}
+
+	void Summary(std::uint64_t frames, std::uint64_t seconds)
+	{
+		std::uint32_t counts[4]{};
+		Out("==== SUMMARY ====");
+		Out("| id  | name            | result  | reason");
+		for (const Row& r : g_rows) {
+			++counts[static_cast<std::uint32_t>(r.result)];
+			Out("| %-3s | %-15s | %-7s | %s", r.id, r.name, ResultName(r.result), r.reason.c_str());
+		}
+		Out("TOTAL pass=%u fail=%u invalid=%u skip=%u frames=%llu seconds=%llu", counts[0], counts[1], counts[2], counts[3],
+			static_cast<unsigned long long>(frames), static_cast<unsigned long long>(seconds));
+	}
+}

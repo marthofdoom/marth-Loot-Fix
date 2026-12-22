@@ -1,0 +1,299 @@
+#include "SelfTest_internal.h"
+
+#include "Eligible.h"
+#include "Engine.h"
+#include "Seats.h"
+
+#include <Windows.h>
+
+#include <cstdarg>
+#include <cstdio>
+
+namespace swl::selftest
+{
+	namespace
+	{
+		using ExecuteConsoleLineFn = void (*)(void* console, const char* format, ...);
+		struct RefFunctor;
+		using LookupRefHandleFn = void (*)(void* registry, std::uint32_t handle, RefFunctor* functor);
+		using LootableCountFn = std::uint32_t (*)(const void* entry, const std::uint32_t* ownerHandle);
+		using EntryTestFn = bool (*)(const void* entry);
+		using RemoveItemFn = std::uint32_t* (*)(void* actor, std::uint32_t* outHandle, void* request);
+
+		struct Calls
+		{
+			ExecuteConsoleLineFn  execute = nullptr;
+			LookupRefHandleFn     lookupRef = nullptr;
+			LootableCountFn       lootableCount = nullptr;
+			EntryTestFn           shownInUI = nullptr;
+			EntryTestFn           questItem = nullptr;
+			RemoveItemFn          removeItem = nullptr;  // Actor::RemoveItem at its entry: the S9 patch runs first
+			void* const*          console = nullptr;
+			void* const*          refRegistry = nullptr;
+			const std::uint32_t*  lastCount = nullptr;
+			std::uint32_t* const* lastHandles = nullptr;
+			const std::uint32_t*  mainThread = nullptr;
+			const std::uint32_t*  playerHandle = nullptr;
+		};
+		Calls g_calls;
+
+		// LookupRefHandle calls vtable[2](functor, object, handle) under the registry's lock (0x28CCCB2). Slots 0 and 1
+		// are never called there; they point at a function that does nothing.
+		struct RefResult
+		{
+			bool          found = false;
+			std::uint32_t id = 0;
+			std::uint8_t  type = 0;
+		};
+		struct RefFunctor
+		{
+			void* const* vtable;
+			RefResult*   out;
+		};
+		void Unused(RefFunctor*) {}
+		// Under the registry's lock: no engine call, no lock, no allocation. The engine's own functor (0x2B7070) accepts
+		// the object when its handle matches and its reference count (low 21 bits of +8) is not 0.
+		void Accept(RefFunctor* self, void* object, std::uint32_t handle)
+		{
+			if (!object || game::At<std::uint32_t>(object, kRefr_Handle) != handle ||
+			    (game::At<std::uint64_t>(object, game::kRefr_RefCount) & 0x1FFFFF) == 0) {
+				return;
+			}
+			self->out->found = true;
+			self->out->id = game::FormId(object);
+			self->out->type = game::FormType(object);
+		}
+		void* const kFunctorTable[3] = { reinterpret_cast<void*>(&Unused), reinterpret_cast<void*>(&Unused), reinterpret_cast<void*>(&Accept) };
+
+		// Same request layout as the strip's (Strip.cpp) and quick loot's (0x147D363 to 0x147D39B).
+		struct RemoveRequest
+		{
+			void*         object = nullptr;
+			void*         instance = nullptr;
+			void*         extra = nullptr;
+			std::uint32_t handle = game::kNoHandle;
+			std::uint32_t count = 0;
+			std::uint32_t reason = 0;
+			std::uint32_t pad = 0;
+			void*         destination = nullptr;
+			void*         dropAt = nullptr;
+			void*         dropRotation = nullptr;
+		};
+		static_assert(offsetof(RemoveRequest, handle) == game::kRemove_Handle && offsetof(RemoveRequest, count) == game::kRemove_Count &&
+		              offsetof(RemoveRequest, reason) == 0x20 && offsetof(RemoveRequest, destination) == game::kRemove_Destination &&
+		              sizeof(RemoveRequest) == 0x40);
+
+		std::uint32_t BitsOf(void* armor)
+		{
+			const auto has = [&](void* keyword) { return keyword && game::HasKeyword(armor, game::kArmor_Keywords, keyword); };
+			return (has(g_refs.suit) ? game::kMask_Suit : 0u) | (has(g_refs.helmet) ? game::kMask_Helmet : 0u) |
+			       (has(g_refs.pack) ? game::kMask_Pack : 0u) | (has(g_refs.body) ? game::kMask_Body : 0u) |
+			       (has(g_refs.head) ? game::kMask_Head : 0u);
+		}
+	}
+
+	void ResolveEngine(std::uintptr_t base)
+	{
+		const auto at = [&](StIndex i) { return base + kStSeats[i].At(); };
+		g_calls.execute = reinterpret_cast<ExecuteConsoleLineFn>(at(kSt_ExecuteConsoleLine));
+		g_calls.lookupRef = reinterpret_cast<LookupRefHandleFn>(at(kSt_LookupRefHandle));
+		g_calls.lootableCount = reinterpret_cast<LootableCountFn>(at(kSt_LootableCount));
+		g_calls.shownInUI = reinterpret_cast<EntryTestFn>(at(kSt_IsItemShownInUI));
+		g_calls.questItem = reinterpret_cast<EntryTestFn>(at(kSt_IsQuestItem));
+		g_calls.removeItem = reinterpret_cast<RemoveItemFn>(Address(base, kSeat_S9));
+		g_calls.console = reinterpret_cast<void* const*>(at(kSt_ConsoleObject));
+		g_calls.refRegistry = reinterpret_cast<void* const*>(at(kSt_RefHandleRegistry));
+		g_calls.lastCount = reinterpret_cast<const std::uint32_t*>(at(kSt_LastCreatedCount));
+		g_calls.lastHandles = reinterpret_cast<std::uint32_t* const*>(at(kSt_LastCreatedHandles));
+		g_calls.mainThread = reinterpret_cast<const std::uint32_t*>(at(kSt_MainThreadId));
+		g_calls.playerHandle = reinterpret_cast<const std::uint32_t*>(at(kSt_PlayerHandle));
+	}
+
+	void Console(const char* format, ...)
+	{
+		char    line[256];
+		va_list arguments;
+		va_start(arguments, format);
+		std::vsnprintf(line, sizeof(line), format, arguments);
+		va_end(arguments);
+		Out("CMD %s", line);
+		g_calls.execute(*g_calls.console, "%s", line);  // the line itself is never the format (3.2)
+	}
+
+	bool ResolveRef(std::uint32_t handle, std::uint32_t& id, std::uint8_t& type)
+	{
+		void* const registry = *g_calls.refRegistry;
+		if (!registry || handle == 0) {
+			return false;
+		}
+		RefResult  result;
+		RefFunctor functor{ kFunctorTable, &result };
+		g_calls.lookupRef(registry, handle, &functor);
+		id = result.id;
+		type = result.type;
+		return result.found;
+	}
+
+	std::uint32_t LastCreated(std::uint32_t& lastHandle)
+	{
+		const std::uint32_t  count = *g_calls.lastCount;
+		const std::uint32_t* handles = *g_calls.lastHandles;
+		lastHandle = count && handles ? handles[count - 1] : 0;
+		return count;
+	}
+
+	bool          OnMainThread() { return GetCurrentThreadId() == *g_calls.mainThread; }
+	std::uint32_t MainThreadGlobal() { return *g_calls.mainThread; }
+	std::uint32_t PlayerHandleGlobal() { return *g_calls.playerHandle; }
+	void*         Player() { return g_refs.player ? *g_refs.player : nullptr; }
+
+	bool PlayerInWorld()
+	{
+		void* const player = Player();
+		return player && game::Ptr(player, game::kActor_Process) && game::Ptr(player, game::kRefr_ParentCell);
+	}
+
+	std::uint32_t LifeOf(const void* actor) { return game::LifeState(game::At<std::uint32_t>(actor, game::kActor_State)); }
+
+	std::uint32_t CacheOf(void* actor)
+	{
+		const std::uint32_t* cache = game::MaskCache(actor);
+		return cache ? game::ReadMask(cache) : 0;
+	}
+
+	bool HasProcess(const void* actor) { return game::Ptr(actor, game::kActor_Process) != nullptr; }
+
+	Snapshot Snap(void* actor, bool listing)
+	{
+		using namespace game;
+		Snapshot s;
+		s.life = LifeOf(actor);
+		s.process = HasProcess(actor);
+		s.cache = CacheOf(actor);
+		engine::InventoryLock lock(actor);  // recursive, as the mod uses it
+		void* const           list = Ptr(actor, kRefr_Inventory);
+		if (!list) {
+			return s;
+		}
+		s.ok = true;
+		const std::uint32_t owner = At<std::uint32_t>(actor, kRefr_Handle);
+		const std::uint32_t count = At<std::uint32_t>(list, kList_Count);
+		auto* const         items = static_cast<std::uint8_t*>(Ptr(list, kList_Items));
+		for (std::uint32_t i = 0; items && i < count; ++i) {
+			const std::uint8_t* entry = items + std::size_t{ i } * kEntry_Size;
+			void* const         form = Ptr(entry, kEntry_Object);
+			if (!form) {
+				continue;
+			}
+			Item it;
+			it.form = FormId(form);
+			it.type = FormType(form);
+			it.object = form;
+			it.instance = Ptr(entry, kEntry_Instance);
+			it.total = StackTotal(entry);
+			it.worn = At<std::uint32_t>(entry, kEntry_Flags) & 7;
+			it.bits = it.type == kType_Armor ? BitsOf(form) : 0;
+			if (listing) {
+				it.lootable = g_calls.lootableCount(entry, &owner);
+				it.listed = g_calls.shownInUI(entry) && it.lootable > 0 && !g_calls.questItem(entry);
+			}
+			s.items.push_back(it);
+		}
+		return s;
+	}
+
+	std::uint32_t CarriedOf(const Snapshot& s, std::uint32_t form)
+	{
+		std::uint32_t total = 0;
+		for (const Item& it : s.items) {
+			total += it.form == form ? it.total : 0;
+		}
+		return total;
+	}
+
+	const Item* WornWith(const Snapshot& s, std::uint32_t bit)
+	{
+		for (const Item& it : s.items) {
+			if (it.type == game::kType_Armor && it.worn && (it.bits & bit)) {
+				return &it;
+			}
+		}
+		return nullptr;
+	}
+
+	std::uint32_t PlayerCount(std::uint32_t form)
+	{
+		void* const player = Player();
+		if (!player) {
+			return 0;
+		}
+		const Snapshot s = Snap(player, false);
+		return CarriedOf(s, form);
+	}
+
+	const char* TakeName(Take t)
+	{
+		switch (t) {
+		case Take::Taken: return "taken";
+		case Take::NoEntry: return "no entry";
+		case Take::NotListed: return "not listed";
+		case Take::NoHandle: return "no stack handle";
+		}
+		return "?";
+	}
+
+	Take TakeItem(void* actor, std::uint32_t form, void* destination, std::uint32_t& count)
+	{
+		using namespace game;
+		count = 0;
+		engine::InventoryLock lock(actor);
+		void* const           list = Ptr(actor, kRefr_Inventory);
+		if (!list) {
+			return Take::NoEntry;
+		}
+		const std::uint32_t n = At<std::uint32_t>(list, kList_Count);
+		auto* const         items = static_cast<std::uint8_t*>(Ptr(list, kList_Items));
+		std::uint32_t       index = n;
+		for (std::uint32_t pass = 0; pass < 2 && index == n; ++pass) {
+			for (std::uint32_t i = 0; items && i < n; ++i) {
+				const std::uint8_t* entry = items + std::size_t{ i } * kEntry_Size;
+				void* const         object = Ptr(entry, kEntry_Object);
+				if (object && FormId(object) == form && (pass == 1 || IsWorn(entry))) {
+					index = i;
+					break;
+				}
+			}
+		}
+		if (index == n) {
+			return Take::NoEntry;
+		}
+		const std::uint8_t* entry = items + std::size_t{ index } * kEntry_Size;
+		const std::uint32_t owner = At<std::uint32_t>(actor, kRefr_Handle);
+		const std::uint32_t lootable = g_calls.lootableCount(entry, &owner);
+		if (!g_calls.shownInUI(entry) || lootable == 0 || g_calls.questItem(entry)) {
+			return Take::NotListed;
+		}
+		std::uint32_t handle = kNoHandle;
+		engine::g.makeItemHandle(&handle, At<std::uint32_t>(list, kList_OwnerHandle), index);
+		if (handle == kNoHandle) {
+			return Take::NoHandle;
+		}
+		RemoveRequest request;
+		request.object = Ptr(entry, kEntry_Object);  // not null (0xB666C1)
+		request.instance = Ptr(entry, kEntry_Instance);
+		request.handle = handle;
+		request.count = lootable;
+		request.reason = kReason_QuickLoot;
+		request.destination = destination;
+		AddRef(request.instance);  // borrowed by the request, as Strip.cpp does
+		void* const instance = request.instance;
+		std::uint32_t outHandle = kNoHandle;
+		g_calls.removeItem(actor, &outHandle, &request);  // the entry pointer is not used after this
+		if (void* const registry = *engine::g.handleRegistry; registry) {
+			engine::g.releaseItemHandle(registry, &handle);
+		}
+		Release(instance);
+		count = lootable;
+		return Take::Taken;
+	}
+}

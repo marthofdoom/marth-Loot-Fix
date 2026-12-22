@@ -14,6 +14,7 @@
 #include "SeatCheck.h"
 #include "Seats.h"
 #include "Settings.h"
+#include "StTable.h"
 #include "SuitFamily.h"
 #include "Version.h"
 
@@ -206,6 +207,41 @@ static void TestSeats(const char* exePath, const char* libPath)
 		}
 		Check(applyCalls == 16 && writers,
 			"ApplyWornVisibility has 16 direct callers; the six cache writers store the mask before calling it (0xB71A69, 0x195C73B, 0x19A23BD, 0x1A84243, 0x1A849BD, 0x1A85226)");
+	}
+
+	// The dev-build self-test's own table (selftest/StTable.h, Docs/PLAN-SELFTEST.md 3.1 and 11 item 2): checked the
+	// same way in every build, so a wrong id, RVA or byte fails the build even though the release DLL does not hold it.
+	{
+		for (const Seat& seat : selftest::kStSeats) {
+			Check(VerifySeat(seat, library, view, line, sizeof(line)), (std::string("self-test ") + line).c_str());
+		}
+		for (const Range& range : selftest::kStRanges) {
+			Check(VerifyRange(range, library, view, line, sizeof(line)), (std::string("self-test ") + line).c_str());
+		}
+		bool readOnly = true;
+		for (const Seat& seat : selftest::kStSeats) {
+			readOnly &= (seat.kind == Kind::CheckCode && seat.byteCount == 8) || (seat.kind == Kind::CheckData && seat.byteCount == 0);
+			readOnly &= !patch::TouchesForbiddenSlot(seat.At(), 8);
+		}
+		bool apart = true;
+		for (std::uint32_t i = 0; i < kHookCount; ++i) {
+			const std::uint32_t at = kSeats[i].At();
+			for (const Seat& seat : selftest::kStSeats) {
+				apart &= seat.kind != Kind::CheckCode || at + patch::kPatchSize <= seat.At() || seat.At() + seat.byteCount <= at;
+			}
+			for (const Range& range : selftest::kStRanges) {
+				apart &= at + patch::kPatchSize <= range.At() || range.At() + range.size <= at;
+				apart &= !patch::TouchesForbiddenSlot(range.At(), range.size);
+			}
+		}
+		Check(readOnly && apart, "self-test table: called functions and read globals only, none on a patched seat or the mask vtable slot");
+		// The quick-loot request fields the take copies (0x147D38C: mov [rbp-0x40], 0x2A is request + 0x20 when the
+		// request starts at rbp-0x60, lea r8, [rbp-0x60] at 0x147D589), and Actor::RemoveItem is the S9 entry.
+		Check(image[0x147D38C] == 0xC7 && image[0x147D38E] == 0xC0 && image[0x147D38F] == selftest::kReason_QuickLoot &&
+		          kSeats[kSeat_S9].At() == 0x19480B0,
+			"quick loot sends reason 0x2A at request + 0x20 (0x147D38C) through vfunc +0x458; the take calls Actor::RemoveItem 0x19480B0 (S9)");
+		Check(selftest::kStSeats[selftest::kSt_LootableCount].rva == kSeats[kSeat_S1].rva && selftest::kStSeats[selftest::kSt_IsItemShownInUI].rva == kRanges[kRange_ShownInUI].rva,
+			"self-test LootableCount and IsItemShownInUI are the functions the mod's seat S1 and its range live in");
 	}
 
 	// Kinds must match what Main.cpp assumes about the order.

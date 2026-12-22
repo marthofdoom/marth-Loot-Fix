@@ -3,6 +3,8 @@ project(marthLootFix LANGUAGES CXX)
 
 # The probe build of the first stage (watches and logs only). Off in the release build.
 option(LOOTFIX_PROBE "Also build the log-only probe DLL and its stub test" OFF)
+# The dev-build self-test (Docs/PLAN-SELFTEST.md). Off in the release build; never shipped.
+option(LOOTFIX_DEV_SELFTEST "Build the dev DLL with the self-test compiled in" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,6 +38,18 @@ target_include_directories(marthLootFix SYSTEM PRIVATE third_party/sfse)
 target_compile_definitions(marthLootFix PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(marthLootFix PRIVATE ${LOOTFIX_WARNINGS})
 target_link_libraries(marthLootFix PRIVATE shell32 ole32)
+if(LOOTFIX_DEV_SELFTEST)
+	target_sources(marthLootFix PRIVATE
+		selftest/EngineCalls.cpp
+		selftest/Fixtures.cpp
+		selftest/Record.cpp
+		selftest/Runner.cpp
+		selftest/Seats.cpp
+		selftest/Tests.cpp
+	)
+	target_include_directories(marthLootFix PRIVATE selftest)
+	target_compile_definitions(marthLootFix PRIVATE LOOTFIX_DEV_SELFTEST=1)
+endif()
 
 # Loads the finished DLL into a stand-in for the game. Linked away from the game's preferred address.
 add_executable(LoadTest tests/LoadTest.cpp)

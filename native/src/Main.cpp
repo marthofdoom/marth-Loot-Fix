@@ -18,6 +18,9 @@
 #include "SellPerk.h"
 #include "Settings.h"
 #include "Version.h"
+#ifdef LOOTFIX_DEV_SELFTEST
+#include "SelfTest.h"
+#endif
 
 #include <Windows.h>
 #include <ShlObj.h>
@@ -365,6 +368,9 @@ namespace
 			clothes::RunClothesJob();  // first: a new body is stripped before the repair job stores a mask for it
 			mask::RunRepairJob();
 			sellperk::OnFrame();
+#ifdef LOOTFIX_DEV_SELFTEST
+			selftest::Tick();
+#endif
 		}
 		void Destroy() override {}
 	};
@@ -435,6 +441,9 @@ namespace
 	{
 		if (message && message->type == SFSEMessagingInterface::kMessage_PostDataLoad) {
 			OnDataLoaded();
+#ifdef LOOTFIX_DEV_SELFTEST
+			selftest::OnDataLoaded(g_state.installed);
+#endif
 		}
 	}
 }
@@ -467,6 +476,11 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 	log::Line("game version %u.%u.%u.%u (%08X), built for %u.%u.%u.%u", game >> 24, (game >> 16) & 0xFF, (game >> 4) & 0xFFF, game & 0xF, game,
 		kGameVersion[0], kGameVersion[1], kGameVersion[2], kGameVersion[3]);
 	ReadSettings();
+#ifdef LOOTFIX_DEV_SELFTEST
+	if (selftest::ReadIni(GameFolder())) {
+		g_settings.logChecks = true;
+	}
+#endif
 	LogSettings();
 	if (!g_settings.enabled) {
 		log::Line("bEnabled=0 in marthLootFix.ini: nothing is installed");
@@ -491,6 +505,9 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 	if (!VerifyAll(false)) {
 		return RefuseAtLoad("a check failed, see the REFUSED line above");
 	}
+#ifdef LOOTFIX_DEV_SELFTEST
+	selftest::VerifySeats(g_state.library, g_state.image);
+#endif
 	engine::Resolve(Base());
 
 	const PluginHandle handle = sfse->GetPluginHandle();

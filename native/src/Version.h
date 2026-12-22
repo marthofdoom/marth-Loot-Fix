@@ -4,6 +4,10 @@
 #define LOOTFIX_PLUGIN_NAME "marth Loot Fix"
 #define LOOTFIX_PLUGIN_AUTHOR "marth"
 #define LOOTFIX_VERSION_TEXT "1.0.0"
+#ifdef LOOTFIX_DEV_SELFTEST
+#undef LOOTFIX_VERSION_TEXT
+#define LOOTFIX_VERSION_TEXT "1.0.0-dev-selftest"
+#endif
 
 namespace swl
 {

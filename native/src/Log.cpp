@@ -1,4 +1,7 @@
 #include "Log.h"
+#ifdef LOOTFIX_DEV_SELFTEST
+#include "SelfTest.h"
+#endif
 
 #include <Windows.h>
 #include <ShlObj.h>
@@ -63,6 +66,9 @@ namespace swl::log
 		SYSTEMTIME now;
 		GetLocalTime(&now);
 		int length = std::snprintf(text, sizeof(text), "[%02u:%02u:%02u.%03u] ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+#ifdef LOOTFIX_DEV_SELFTEST
+		const int stamp = length;
+#endif
 
 		va_list arguments;
 		va_start(arguments, format);
@@ -72,6 +78,9 @@ namespace swl::log
 			const int room = static_cast<int>(sizeof(text)) - length - 3;
 			length += body < room ? body : room;
 		}
+#ifdef LOOTFIX_DEV_SELFTEST
+		selftest::OnLogLine(text + stamp, length - stamp);
+#endif
 		text[length++] = '\r';
 		text[length++] = '\n';
 		Write(text, length);
