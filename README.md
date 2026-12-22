@@ -62,7 +62,7 @@ v1 sells at vanilla prices. An optional sell-price change was explored and shelv
 ## Known limits
 - Bodies from before the mod are not specially handled. Everything above is for deaths that happen with the mod installed.
 - A human who dies before its body is drawn (no 3D yet) keeps any hidden gear. Its clothes are re-checked only if it is
-  first drawn within about 60 s of dying, and not at all if a save is loaded first. In that rare case taking its suit
+  first drawn within 3600 frames of dying (about a minute at 60 fps), and not at all if a save is loaded first. In that rare case taking its suit
   can show skin.
 - StarUI HUD's quick-loot TAKE ALL always takes worn gear. `bTakeAllTakesWornGear=0` only affects the container menu.
 - If you take a body's clothes, bring it back to life without a full reset (console `resurrect`) and kill it again,

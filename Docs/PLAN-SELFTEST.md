@@ -223,7 +223,7 @@ Already in the mod's table and reused: the engine main thread id
 with their ranges (startup store 0x1898895, frame `inc` 0x1888ACC;
 moved there by `PLAN-THREADING.md` 4.1), `Actor::RemoveItem` entry
 0x19480B0 (seat S9; called at its entry, so S9 runs), MakeItemHandle,
-ReleaseItemHandle, the inventory lock, LookupFormByID, FindPerk,
+ReleaseItemHandle, the inventory lock, LookupFormByID,
 the player pointer, the keyword slots, the item-handle registry.
 
 Offset added: reference handle `u32` at `+0x24` (**READ** 0x2B7074,

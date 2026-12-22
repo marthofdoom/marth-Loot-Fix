@@ -25,6 +25,4 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-====
-
-The remainder of the files are currently not under a permissive license.
+(SFSE's own license file goes on to say its other files are not under a permissive license. This mod uses none of them: only PluginAPI.h, under the MIT text above. marth Loot Fix itself is MIT, see LICENSE.)
