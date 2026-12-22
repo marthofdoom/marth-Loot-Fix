@@ -432,8 +432,12 @@ during a loading screen or while the window is not active (1.3).
   paused (10 s at 60 fps for the two 600s). Cost: one body keeps hidden
   gear or carried clothes, logged. The unpaused counter of 1.2 would
   avoid it; not used now, because its meaning is INFERRED.
-- A note can outlive a save load by up to 120 frames (`PLAN-V1.md` 11
-  item 19). Still true; those frames are now 2 s at 60 fps, not 0.5 s.
+- A note could outlive a save load by up to 120 frames (`PLAN-V1.md` 11
+  item 19). Fix round "pending state cleared on load": no longer; at
+  PreLoadGame the lists are emptied and ring items stamped with an
+  older load epoch are dropped at the pop (`PLAN-V1.md` 3.5, "Across a
+  save load"). The handler empties the lists itself only on the main
+  thread outside the jobs, else the next frame seat does.
 
 ---
 
@@ -574,7 +578,10 @@ Game (one self-test run, Engine Fixes installed):
   not allowed for that mutex). At S10 the mutex is free.
 - **Re-entry.** READ: the pass has one caller and does not call itself.
 - **The log.** `log::Line` is single-threaded. After load every line
-  comes from the seat. The dev-only task must not log.
+  comes from the seat, or from the PreLoadGame handler when it runs on
+  the engine's main thread outside the jobs (the `load: cleared` line;
+  on any other thread it only sets a flag for the seat). The dev-only
+  task must not log.
 - **SFSE updates.** The release no longer depends on which function
   SFSE hooks for tasks, or on its thread.
 - **Game update.** Ids resolve elsewhere or bytes differ: stand-down,
@@ -584,8 +591,8 @@ Game (one self-test run, Engine Fixes installed):
 - **Frame generation.** The counter counts main-loop passes, not
   presented frames.
 - **Still open** (unchanged): actor lifetime across a job step
-  (`PLAN-V1.md` 11 item 20); a job or note that crosses a save load
-  (item 19).
+  (`PLAN-V1.md` 11 item 20). A job or note that crosses a save load
+  (item 19): closed by design, see 5.
 
 ---
 

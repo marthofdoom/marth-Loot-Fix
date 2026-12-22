@@ -5,6 +5,7 @@
 #include "Engine.h"
 #include "Game.h"
 #include "IdTable.h"
+#include "LoadEpoch.h"
 #include "Log.h"
 #include "Queue.h"
 #include "Settings.h"
@@ -25,6 +26,7 @@ namespace swl::clothes
 		{
 			std::uint32_t id = 0;
 			std::uint32_t mask = 0;  // the cached mask when S7 ran: the one frozen at death
+			std::uint32_t epoch = 0; // g_loadEpoch at the push: an item from before a save load is dropped at the pop
 		};
 
 		MpscQueue<Death, 1024> g_deaths;    // S7 pushes, the job pops
@@ -148,8 +150,13 @@ namespace swl::clothes
 		// Moves the deaths S7 queued, and the raw masks S5 noted, into the job.
 		void PopDeaths()
 		{
-			Death death;
+			std::uint64_t stale = 0;  // pushed before the last save load (LoadEpoch.h): dropped
+			Death         death;
 			while (g_deaths.Pop(death)) {
+				if (!g_loadEpoch.Current(death.epoch)) {
+					++stale;
+					continue;
+				}
 				// S7 runs once per worn piece: one job per body, the first non-zero mask kept.
 				const auto it = std::find_if(g_jobs.begin(), g_jobs.end(), [&](const Job& j) { return j.id == death.id; });
 				if (it != g_jobs.end()) {
@@ -171,10 +178,17 @@ namespace swl::clothes
 			const std::uint64_t now = NowMs();
 			Death               note;
 			while (g_rawNotes.Pop(note)) {
+				if (!g_loadEpoch.Current(note.epoch)) {
+					++stale;
+					continue;
+				}
 				g_notes.Add(note.id, note.mask, now, g_frame);  // the first note for a body is kept
 			}
 			g_notes.Tick(now, g_frame);
 			if (g_settings.logChecks) {
+				if (stale) {
+					log::Line("clothes: %llu deaths and raw mask notes from before the load dropped", static_cast<unsigned long long>(stale));
+				}
 				if (const std::uint64_t dropped = g_rawNotes.TakeDropped()) {
 					// A body whose note was lost uses S7's read.
 					log::Line("clothes: %llu raw mask notes dropped (queue full)", static_cast<unsigned long long>(dropped));
@@ -423,7 +437,7 @@ namespace swl::clothes
 			void* const actor = game::Ptr(context, 0);
 			if (Eligible(actor)) {
 				const std::uint32_t* cache = game::MaskCache(actor);
-				g_deaths.Push(Death{ game::FormId(actor), cache ? game::ReadMask(cache) : 0 });
+				g_deaths.Push(Death{ game::FormId(actor), cache ? game::ReadMask(cache) : 0, g_loadEpoch.Now() });
 				return 1;  // no copy: the worn piece itself is loot now
 			}
 		}
@@ -448,7 +462,14 @@ namespace swl::clothes
 		return g_pools[kPool_Default].empty() ? 0 : usable;
 	}
 
-	void NoteRawMask(std::uint32_t id, std::uint32_t mask) { g_rawNotes.Push(Death{ id, mask }); }
+	void NoteRawMask(std::uint32_t id, std::uint32_t mask) { g_rawNotes.Push(Death{ id, mask, g_loadEpoch.Now() }); }
+
+	void ClearOnLoad(std::size_t& jobs, std::size_t& notes)
+	{
+		jobs = g_jobs.size();
+		g_jobs.clear();  // keeps the capacity: no free, no allocation
+		notes = g_notes.Clear();
+	}
 
 	bool StripPending(std::uint32_t id)
 	{

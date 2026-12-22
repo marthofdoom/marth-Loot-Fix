@@ -9,6 +9,7 @@ namespace swl
 	{
 		std::uint32_t id = 0;       // actor form id
 		std::uint32_t before = 0;   // the cache when the request was made
+		std::uint32_t epoch = 0;    // g_loadEpoch at the push (LoadEpoch.h): a request from before a save load is dropped
 	};
 
 	// The repair job's pending list (main thread only). One entry per actor, oldest first; full = the oldest goes.
@@ -62,6 +63,15 @@ namespace swl
 			}
 			size_ = kept;
 			return expired;
+		}
+
+		// Every entry goes; returns how many there were (a save load, LoadEpoch.h). The drop count is kept.
+		std::size_t Clear()
+		{
+			const std::size_t n = size_;
+			first_ = 0;
+			size_ = 0;
+			return n;
 		}
 
 		std::size_t   Size() const { return size_; }

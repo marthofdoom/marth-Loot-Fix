@@ -8,6 +8,7 @@
 #include "FrameGate.h"
 #include "Game.h"
 #include "IdTable.h"
+#include "LoadEpoch.h"
 #include "LootSearch.h"
 #include "MaskRule.h"
 #include "Patch.h"
@@ -1038,6 +1039,73 @@ static void TestQueue()
 	Check(good && popped == pushed && popped + queue.TakeDropped() == std::uint64_t{ kThreads } * kEach, "queue: 6 writers, order kept, nothing torn, drops counted");
 }
 
+// Fix round "pending state cleared on load" (LoadEpoch.h): the lists empty, ring items from before the load dropped
+// at the pop, where the clear runs.
+static void TestLoadClear()
+{
+	{
+		static IdTable<8> table;
+		table.Add(1, 7, 0, 0);
+		table.Add(2, 0x18, 0, 0);
+		Check(table.Clear() == 2 && !table.Find(1) && !table.Find(2) && table.Clear() == 0, "load clear: the note table empties, gives how many");
+		table.Add(1, 3, 0, 0);
+		std::uint32_t v = 0;
+		Check(table.Take(1, v) && v == 3, "load clear: a note after the clear is the first one for that id");
+	}
+	{
+		static RetryList list;
+		for (std::uint32_t id = 0; id < RetryList::kCapacity + 2; ++id) {
+			list.Add({ 10 + id, 7 });  // wraps the ring
+		}
+		list.TakeDropped();
+		Check(list.Clear() == RetryList::kCapacity && list.Size() == 0 && list.Clear() == 0, "load clear: the repair list empties, gives how many");
+		list.Add({ 10, 7 });  // was pending before the clear: a new entry, not a duplicate
+		list.Add({ 5, 7 });
+		std::vector<std::uint32_t> order;
+		bool                       fresh = true;
+		list.Tick([&](RetryList::Entry& e) {
+			order.push_back(e.request.id);
+			fresh &= e.tries == 1;
+			return false;
+		});
+		Check(list.Size() == 2 && fresh && order == std::vector<std::uint32_t>{ 10, 5 }, "load clear: requests after the clear are kept, in order, tries from 1");
+	}
+	{
+		struct Item
+		{
+			std::uint32_t id, epoch;
+		};
+		static LoadEpoch             epoch;
+		static MpscQueue<Item, 16>   ring;
+		const std::uint32_t          before = epoch.Now();
+		ring.Push({ 1, epoch.Now() });
+		ring.Push({ 2, epoch.Now() });
+		epoch.Next();  // PreLoadGame
+		ring.Push({ 3, epoch.Now() });
+		ring.Push({ 4, before });  // a hook that read the epoch just before the message, pushed just after
+		std::vector<std::uint32_t> kept;
+		std::uint32_t              stale = 0;
+		Item                       item{};
+		while (ring.Pop(item)) {
+			if (epoch.Current(item.epoch)) {
+				kept.push_back(item.id);
+			} else {
+				++stale;
+			}
+		}
+		Check(epoch.Now() == before + 1 && stale == 3 && kept == std::vector<std::uint32_t>{ 3 },
+			"load clear: ring items stamped before the load are dropped at the pop, also one pushed after it");
+		epoch.Next();
+		Check(!epoch.Current(before + 1) && epoch.Current(before + 2), "load clear: each load moves the epoch on");
+	}
+	{
+		Check(WhereToClear(7, 7, false) == ClearAt::Now, "load clear: the message on the engine's main thread, no job running: cleared in the handler");
+		Check(WhereToClear(7, 8, false) == ClearAt::FrameSeat, "load clear: the message on another thread: cleared at the next frame seat");
+		Check(WhereToClear(7, 7, true) == ClearAt::FrameSeat, "load clear: the message from inside a job: cleared at the next frame seat");
+		Check(WhereToClear(0, 0, false) == ClearAt::FrameSeat, "load clear: main thread id unknown (0): cleared at the next frame seat");
+	}
+}
+
 // ---------------------------------------------------------------- INI, names, suits
 
 static void TestSettings()
@@ -1132,6 +1200,7 @@ int main(int argc, char** argv)
 	TestRetryList();
 	TestIdTable();
 	TestWatch();
+	TestLoadClear();
 	TestFrameGate();
 	TestQueue();
 	TestSettings();

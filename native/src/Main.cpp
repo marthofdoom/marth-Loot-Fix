@@ -15,6 +15,7 @@
 #include "Events.h"
 #include "FrameGate.h"
 #include "Game.h"
+#include "LoadEpoch.h"
 #include "Log.h"
 #include "Loot.h"
 #include "MaskFix.h"
@@ -232,16 +233,41 @@ namespace
 	// the engine's main thread at a point where nothing is held and no job phase of the pass runs (plan 2.2). Its body
 	// is the gate (GetCurrentThreadId and two loads) and, on Run only, the jobs. Every other hook (S1, S1b, S5, S6, S7,
 	// S9) never logs, allocates or locks: it pushes to a fixed ring that the jobs empty here. After load, every log
-	// line comes from here (log::Line is single-threaded).
+	// line comes from here, or from OnPreLoadGame when that runs on the engine's main thread outside the jobs
+	// (log::Line is single-threaded).
 	using RunQueueFn = bool (*)(void* queue);
 	RunQueueFn        g_runQueue = nullptr;  // the call site's callee 0x28D7FD0, filled by Plan
 	FrameGate         g_gate;                // main loop thread only
 	bool              g_firstRunLogged = false;
 	std::atomic<bool> g_notMainLogged{ false };
 	bool              g_jobsStopped = false;  // a job threw: no more jobs this session
+	bool              g_inJobs = false;       // main thread only: RunJobs is on the stack
+
+	// Fix round "pending state cleared on load" (LoadEpoch.h): set by OnPreLoadGame when the lists could not be emptied
+	// there; the next frame seat empties them before any job step. The message's thread and the engine main thread id
+	// read then, for the line.
+	std::atomic<bool>          g_clearAtSeat{ false };
+	std::atomic<std::uint32_t> g_clearThread{ 0 };
+	std::atomic<std::uint32_t> g_clearMain{ 0 };
+
+	// Main thread, no job running: every clothes job, raw mask note and pending repair request goes.
+	void ClearPending(const char* where)
+	{
+		std::size_t jobs = 0, notes = 0;
+		clothes::ClearOnLoad(jobs, notes);
+		const std::size_t repairs = mask::ClearOnLoad();
+		log::Line("load: cleared %zu clothes jobs, %zu notes, %zu repair requests%s", jobs, notes, repairs, where);
+	}
 
 	void RunJobs()
 	{
+		if (g_clearAtSeat.exchange(false, std::memory_order_acq_rel)) {
+			char where[120];
+			std::snprintf(where, sizeof(where), " (at the frame seat: PreLoadGame came on thread %u, main thread %u, %s)",
+				g_clearThread.load(std::memory_order_relaxed), g_clearMain.load(std::memory_order_relaxed),
+				g_clearThread.load(std::memory_order_relaxed) == g_clearMain.load(std::memory_order_relaxed) ? "inside a job" : "another thread");
+			ClearPending(where);
+		}
 		events::Drain();
 		clothes::RunClothesJob();  // first: a new body is stripped before the repair job stores a mask for it
 		mask::RunRepairJob();
@@ -285,9 +311,12 @@ namespace
 			return result;
 		}
 		try {
+			g_inJobs = true;
 			RunJobs();
+			g_inJobs = false;
 		} catch (...) {
 			// No exception may leave the hook into the engine's main loop (plan 8).
+			g_inJobs = false;
 			g_jobsStopped = true;
 			log::Line("!!!! frame seat: a job failed (C++ exception): no hidden-gear strip, no clothes, no mask repair, no sell perk until the game restarts");
 		}
@@ -520,6 +549,28 @@ namespace
 			g_settings.takeAllTakesWornGear ? "takes" : "leaves", g_settings.logChecks ? "on" : "off");
 	}
 
+	// SFSE's PreLoadGame (fix round "pending state cleared on load", LoadEpoch.h). The epoch moves on first, so from
+	// here every ring item pushed before is dropped at its pop. Then the main-thread lists are emptied: here when this is
+	// the engine's main thread and no job is on the stack (the jobs are the lists' only other users, all on that thread);
+	// else the next frame seat does it, before any job step (no frame seat runs during the load itself,
+	// PLAN-THREADING.md 6). Which thread SFSE 0.2.21 sends the message on is not READ (only PluginAPI.h of SFSE is
+	// used): the line says which way it went. SFSE sends no new-game message (PluginAPI.h: PreLoadGame and
+	// PostLoadGame only).
+	void OnPreLoadGame()
+	{
+		g_loadEpoch.Next();
+		const std::uint32_t thread = GetCurrentThreadId();
+		const std::uint32_t mainId = *engine::g.mainThreadId;
+		const bool          onMain = mainId != 0 && thread == mainId;
+		if (WhereToClear(mainId, thread, onMain && g_inJobs) == ClearAt::Now) {  // g_inJobs is read on the main thread only
+			ClearPending("");
+			return;
+		}
+		g_clearThread.store(thread, std::memory_order_relaxed);
+		g_clearMain.store(mainId, std::memory_order_relaxed);
+		g_clearAtSeat.store(true, std::memory_order_release);
+	}
+
 	void OnMessage(SFSEMessagingInterface::Message* message)
 	{
 #ifdef LOOTFIX_DEV_SELFTEST
@@ -527,6 +578,9 @@ namespace
 			selftest::OnGameMessage(message->type);
 		}
 #endif
+		if (message && message->type == SFSEMessagingInterface::kMessage_PreLoadGame && g_state.installed) {
+			OnPreLoadGame();
+		}
 		if (message && message->type == SFSEMessagingInterface::kMessage_PostDataLoad) {
 			OnDataLoaded();
 #ifdef LOOTFIX_DEV_SELFTEST

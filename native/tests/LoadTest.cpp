@@ -336,6 +336,12 @@ namespace
 		return n;
 	}
 
+	void Send(std::uint32_t type)
+	{
+		SFSEMessagingInterface::Message message{ "SFSE", type, 0, nullptr };
+		g_listener(&message);
+	}
+
 	void DataLoaded()
 	{
 		SFSEMessagingInterface::Message message{ "SFSE", SFSEMessagingInterface::kMessage_PostDataLoad, 0, nullptr };
@@ -507,6 +513,25 @@ int wmain(int argc, wchar_t** argv)
 		const std::string text = ReadLog();
 		Check(ok && g_queueRuns == 7 && Count(text, "frame seat: first run") == 1 && Count(text, "!!!! frame seat: called on thread") == 1,
 			"S10: frames 5, 6, 7, 7, 8: the original runs every call, each line only once");
+		// Fix round "pending state cleared on load": PreLoadGame on the main thread empties the lists in the handler;
+		// on another thread the next frame seat does it, once.
+		Check(Count(text, "load: cleared") == 0, "no load line before a PreLoadGame message");
+		Send(SFSEMessagingInterface::kMessage_PreLoadGame);
+		Check(Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes, 0 repair requests") == 1 && !Logged("(at the frame seat"),
+			"PreLoadGame on the main thread: cleared in the handler, one line");
+		*mainId = GetCurrentThreadId() + 1;  // the message now comes on "another" thread
+		Send(SFSEMessagingInterface::kMessage_PreLoadGame);
+		Check(Count(ReadLog(), "load: cleared") == 1, "PreLoadGame on another thread: nothing cleared in the handler");
+		*mainId = GetCurrentThreadId();
+		*frame = 9;
+		ok = CallFrameSeat(image, queue);
+		*frame = 10;
+		ok &= CallFrameSeat(image, queue);
+		char deferred[200];
+		std::snprintf(deferred, sizeof(deferred),
+			"load: cleared 0 clothes jobs, 0 notes, 0 repair requests (at the frame seat: PreLoadGame came on thread %lu, main thread %lu, another thread)",
+			GetCurrentThreadId(), GetCurrentThreadId() + 1);
+		Check(ok && Logged(deferred) && Count(ReadLog(), "load: cleared") == 2, "PreLoadGame on another thread: cleared at the next frame seat, once");
 		*mainId = 0;
 		*frame = 0;
 		StubRunQueue(image, false);

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 // Death (Docs/PLAN-V1.md 3.5, 3.7): S7 replaces the 10% copy of worn armour for eligible bodies and queues them with
@@ -26,4 +27,10 @@ namespace swl::clothes
 	// Any thread, lock-free (S5): the mask function's raw result for a dying body (life state 1) when the corrected
 	// result differs or the cache is still 0. The first note for a body is the mask it died with.
 	void NoteRawMask(std::uint32_t id, std::uint32_t mask);
+
+	// Main thread, never while RunClothesJob runs (Main.cpp, at SFSE's PreLoadGame or at the next frame seat): drops
+	// every clothes job (strip, clothes, watch) and every raw mask note; gives how many (fix round "pending state
+	// cleared on load", LoadEpoch.h). The rings are not touched here: their items carry the epoch and are dropped at
+	// the pop.
+	void ClearOnLoad(std::size_t& jobs, std::size_t& notes);
 }

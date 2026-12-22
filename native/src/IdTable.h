@@ -66,6 +66,17 @@ namespace swl
 			return false;
 		}
 
+		// Every entry goes; returns how many there were (a save load, LoadEpoch.h).
+		std::size_t Clear()
+		{
+			std::size_t n = 0;
+			for (Slot& s : slots_) {
+				n += s.used ? 1 : 0;
+				s.used = false;
+			}
+			return n;
+		}
+
 		void Tick(std::uint64_t nowMs, std::uint64_t frame)
 		{
 			for (Slot& s : slots_) {

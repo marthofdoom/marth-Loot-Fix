@@ -822,6 +822,7 @@ namespace swl::selftest
 
 	void VerifySeats(const AddressLibrary& library, const ImageView& image)
 	{
+		SetImageBase(reinterpret_cast<std::uintptr_t>(image.base));  // before any seat is installed (PostDataLoad)
 		g_flags.verified = false;
 		std::uint32_t bad = 0;
 		char          line[400];

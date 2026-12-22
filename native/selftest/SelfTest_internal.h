@@ -201,6 +201,10 @@ namespace swl::selftest
 	std::uint64_t StripTapMark();
 	bool          StripTapOf(std::uint64_t mark, std::uint32_t actor, std::uint32_t form, std::uint32_t& outHandle);
 
+	// SFSEPlugin_Load (VerifySeats), before any seat is installed: the game image's base, for NoteRemoveCall's caller
+	// RVA. Written once, read by the S9 tap on any thread after the install.
+	void SetImageBase(std::uintptr_t base);
+
 	// The S9 tap (NoteRemoveCall): one note per ARMO removal from an eligible body, numbered from load (never reset;
 	// past kRemoveNotes a note is not kept and RemoveTapComplete is false from then on).
 	struct RemoveNote

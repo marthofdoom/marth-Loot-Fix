@@ -38,7 +38,7 @@ fi
 echo "ok   the mask vtable slot 0x4CB9BE8 is named only by its guard"
 # MIT only: the one third-party header is SFSE's PluginAPI.h.
 if grep -rhoE '#include *[<"][^>"]+[>"]' "$HERE/src" "$HERE/selftest" --include='*.cpp' --include='*.h' --exclude-dir=probe | sort -u \
-	| grep -vE '"(AddressLibrary|Clothes|ClothesWatch|Eligible|Engine|Events|FrameGate|Game|IdTable|Log|Loot|LootSearch|MaskFix|MaskRule|Patch|Queue|RetryList|SeatCheck|Seats|SellPerk|Settings|Strip|SuitFamily|SuitFamilies|Version|PluginAPI|SelfTest|SelfTest_internal|StTable)\.(h|inc)"' \
+	| grep -vE '"(AddressLibrary|Clothes|ClothesWatch|Eligible|Engine|Events|FrameGate|Game|IdTable|LoadEpoch|Log|Loot|LootSearch|MaskFix|MaskRule|Patch|Queue|RetryList|SeatCheck|Seats|SellPerk|Settings|Strip|SuitFamily|SuitFamilies|Version|PluginAPI|SelfTest|SelfTest_internal|StTable)\.(h|inc)"' \
 	| grep -vE '<[a-z_]+>|<(Windows|ShlObj|intrin)\.h>'; then
 	echo "FAIL an include that is not ours, SFSE's PluginAPI.h, Windows or the C++ library"; exit 1
 fi

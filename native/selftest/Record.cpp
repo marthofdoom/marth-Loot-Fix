@@ -47,6 +47,7 @@ namespace swl::selftest
 		constexpr std::size_t      kRemoveReason = 0x20;  // u32 (Strip.cpp RemoveRequest): 3 and 0x2D drop into the world, 0 deletes
 		RemoveSlot                 g_removes[kRemoveNotes];
 		std::atomic<std::uint64_t> g_removeNext{ 0 };
+		std::uintptr_t             g_imageBase = 0;  // SetImageBase, at plugin load (before any seat is installed)
 
 		// The clothes tap: the clothes the job settled on per body ("clothes <id> added=<form>", "kept=<form>", or the
 		// watch's "after 3D: ... form=<form>"), the last line winning. Fixed table, never reset; past kGiven bodies a
@@ -168,7 +169,7 @@ namespace swl::selftest
 		if (i >= kRemoveNotes) {
 			return;  // RemoveTapComplete is false from now on
 		}
-		static const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+		const std::uintptr_t base = g_imageBase;  // a plain global: no magic static (its init guard) in a hook
 		void* const       destination = game::Ptr(request, game::kRemove_Destination);
 		RemoveNote&       n = g_removes[i].note;
 		n.actor = game::FormId(actor);
@@ -179,6 +180,8 @@ namespace swl::selftest
 		n.caller = returnAddress > base && returnAddress - base < 0xFFFFFFFFu ? static_cast<std::uint32_t>(returnAddress - base) : 0;
 		g_removes[i].ready.store(true, std::memory_order_release);
 	}
+
+	void SetImageBase(std::uintptr_t base) { g_imageBase = base; }
 
 	std::uint64_t RemoveTapMark() { return g_removeNext.load(std::memory_order_acquire); }
 
