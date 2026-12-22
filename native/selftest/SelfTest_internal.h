@@ -340,7 +340,7 @@ namespace swl::selftest
 	GameMessages Messages();
 
 	// T15's save, `save lootfix_selftest` (never kept, review "never keep that save"): its files (exactly
-	// lootfix_selftest.sfs, .sfs.bak and .sfse) are deleted after the load and again at Finish (a guard), in the folder
+	// lootfix_selftest.sfs, .sfs.bak and .sfse) are deleted at Finish only, in the folder
 	// the game saves to (SaveFolder) and in Documents\My Games\Starfield\Saves. Logs what it did; a WARN when none.
 	inline constexpr char kRunSave[] = "lootfix_selftest";
 	void DeleteRunSave(const char* when);
