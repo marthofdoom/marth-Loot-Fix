@@ -10,6 +10,10 @@ namespace swl
 		{ "S9 Actor::RemoveItem", Kind::Entry, 101136, 0x19480B0, 0x0, { 0x48, 0x89, 0x5C, 0x24, 0x10 }, 5, 0, 0x0 },
 		{ "S7 DeathDropWornArmor 10% roll call", Kind::CallSite, 100459, 0x18DA660, 0x10D, { 0xE8, 0x9E, 0x01, 0x00, 0x00 }, 5, 100460, 0x18DA910 },
 		{ "S6 container menu Take All per-item call", Kind::CallSite, 113690, 0x1EAF110, 0x2C2, { 0xE8, 0x89, 0x7B, 0x00, 0x00 }, 5, 113792, 0x1EB6F60 },
+		// The first call of the main-loop pass 0x1888410 (its one caller: the main loop at 0x189D7F6): the run of the
+		// command queue Main + 0x200, 0x28D7FD0 (SFSE's task hook detours that function's entry, not this call).
+		// Docs/PLAN-THREADING.md 2.1.
+		{ "S10 main-loop pass: command-queue run call", Kind::CallSite, 99406, 0x1888410, 0xF4, { 0xE8, 0xC7, 0xFA, 0x04, 0x01 }, 5, 139493, 0x28D7FD0 },
 
 		{ "WornCount", Kind::CheckCode, 63619, 0xB6B750, 0x0, { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x44, 0x88, 0x4C }, 8, 0, 0x0 },
 		{ "ApplyWornVisibility", Kind::CheckCode, 100540, 0x18E6770, 0x0, { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41 }, 8, 0, 0x0 },
@@ -43,6 +47,8 @@ namespace swl
 		{ "keyword slot: body apparel", Kind::CheckData, 910859, 0x5F00908, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "keyword slot: head apparel", Kind::CheckData, 910861, 0x5F00960, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "keyword slot: ShowWornItemsKeyword", Kind::CheckData, 910131, 0x5EFCB78, 0x0, { 0 }, 0, 0, 0x0 },
+		{ "engine main thread id", Kind::CheckData, 883601, 0x5E71700, 0x0, { 0 }, 0, 0, 0x0 },
+		{ "engine frame counter", Kind::CheckData, 810311, 0x58D5870, 0x0, { 0 }, 0, 0, 0x0 },
 	};
 
 	namespace
@@ -82,11 +88,21 @@ namespace swl
 			0x8B, 0x15, 0xD5, 0xA3, 0x7D, 0x04, 0x48, 0x85, 0xD2, 0x74, 0x06, 0x80, 0x7A, 0x2E, 0x04, 0x74,
 			0x03, 0x48, 0x8B, 0xD5, 0xE8, 0x82, 0xDA, 0xD4, 0xFE, 0x84, 0xC0, 0x75, 0x1F,
 		};
+
+		// 0x1898895-0x18988A1 (startup 0x1898870, called once from 0x188155B; the caller 0x18814C0 then calls the main
+		// loop 0x189D520 at 0x1881564 on the same thread): call [GetCurrentThreadId]; mov [0x5E71700], eax. The only
+		// store to 0x5E71700.
+		constexpr std::uint8_t kMainThreadStore[] = { 0xFF, 0x15, 0x7D, 0x6B, 0x1A, 0x02, 0x89, 0x05, 0x5F, 0x8E, 0x5D, 0x04 };
+
+		// 0x1888ACC-0x1888AD2 (the main-loop pass 0x1888410, after its first job phase): inc dword [0x58D5870].
+		constexpr std::uint8_t kFrameCount[] = { 0xFF, 0x05, 0x9E, 0xCD, 0x04, 0x04 };
 	}
 
 	const Range kRanges[kRangeCount] = {
 		{ "mask function dead early-out", 100538, 0x18E5650, 0x30, sizeof(kDeadEarlyOut), kDeadEarlyOut },
 		{ "LootableCount worn-armour clause", 96190, 0x1732350, 0x58, sizeof(kWornClause), kWornClause },
 		{ "IsItemShownInUI worn-armour clause", 96189, 0x17321A0, 0x65, sizeof(kShownInUI), kShownInUI },
+		{ "startup stores the engine main thread id", 99482, 0x1898870, 0x25, sizeof(kMainThreadStore), kMainThreadStore },
+		{ "main loop counts frames", 99406, 0x1888410, 0x6BC, sizeof(kFrameCount), kFrameCount },
 	};
 }

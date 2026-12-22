@@ -108,8 +108,8 @@ namespace swl::selftest
 		g_calls.refRegistry = reinterpret_cast<void* const*>(at(kSt_RefHandleRegistry));
 		g_calls.lastCount = reinterpret_cast<const std::uint32_t*>(at(kSt_LastCreatedCount));
 		g_calls.lastHandles = reinterpret_cast<std::uint32_t* const*>(at(kSt_LastCreatedHandles));
-		g_calls.mainThread = reinterpret_cast<const std::uint32_t*>(at(kSt_EngineMainThread));
-		g_calls.engineFrame = reinterpret_cast<const std::uint32_t*>(at(kSt_EngineFrame));
+		g_calls.mainThread = reinterpret_cast<const std::uint32_t*>(Address(base, kData_EngineMainThread));
+		g_calls.engineFrame = reinterpret_cast<const std::uint32_t*>(Address(base, kData_EngineFrame));
 		g_calls.drainOwner = reinterpret_cast<const std::uint32_t*>(at(kSt_DrainOwner));
 		g_calls.killDefers = reinterpret_cast<const std::uint8_t*>(at(kSt_KillDefers));
 		g_calls.playerHandle = reinterpret_cast<const std::uint32_t*>(at(kSt_PlayerHandle));

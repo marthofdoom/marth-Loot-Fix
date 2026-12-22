@@ -38,7 +38,7 @@ fi
 echo "ok   the mask vtable slot 0x4CB9BE8 is named only by its guard"
 # MIT only: the one third-party header is SFSE's PluginAPI.h.
 if grep -rhoE '#include *[<"][^>"]+[>"]' "$HERE/src" "$HERE/selftest" --include='*.cpp' --include='*.h' --exclude-dir=probe | sort -u \
-	| grep -vE '"(AddressLibrary|Clothes|Eligible|Engine|Events|Game|IdTable|Log|Loot|LootSearch|MaskFix|MaskRule|Patch|Queue|RetryList|SeatCheck|Seats|SellPerk|Settings|Strip|SuitFamily|SuitFamilies|Version|PluginAPI|SelfTest|SelfTest_internal|StTable)\.(h|inc)"' \
+	| grep -vE '"(AddressLibrary|Clothes|Eligible|Engine|Events|FrameGate|Game|IdTable|Log|Loot|LootSearch|MaskFix|MaskRule|Patch|Queue|RetryList|SeatCheck|Seats|SellPerk|Settings|Strip|SuitFamily|SuitFamilies|Version|PluginAPI|SelfTest|SelfTest_internal|StTable)\.(h|inc)"' \
 	| grep -vE '<[a-z_]+>|<(Windows|ShlObj|intrin)\.h>'; then
 	echo "FAIL an include that is not ours, SFSE's PluginAPI.h, Windows or the C++ library"; exit 1
 fi
@@ -73,6 +73,11 @@ if grep -rniE 'selftest' "$STRIP/src"; then
 	echo "FAIL a plugin source names the self-test outside an #ifdef LOOTFIX_DEV_SELFTEST block"; exit 1
 fi
 echo "ok   plugin sources reach the self-test only inside #ifdef LOOTFIX_DEV_SELFTEST blocks"
+# The release runs its jobs in the frame seat S10, not in an SFSE task (Docs/PLAN-THREADING.md 7.3 item 2).
+if grep -rnE 'AddTaskPermanent|kInterface_Task|SFSETaskInterface' "$STRIP/src"; then
+	echo "FAIL a release source uses the SFSE task interface outside an #ifdef LOOTFIX_DEV_SELFTEST block"; exit 1
+fi
+echo "ok   release sources name no SFSE task outside the self-test blocks (the jobs run in the frame seat S10)"
 
 echo "== suit families and shipped INI against Starfield.esm"
 python3 -I "$ROOT/tools/suitfamilies/gen_suit_families.py" "$SF_ESM" --check --ini "$INI"
@@ -123,6 +128,11 @@ load_test() {
 	rm -rf "$RUN/prefix"  # over 1 GB, recreated by the next run
 	grep -q 'LoadTest: 0 failure(s)' "$OUT/$2.txt" || { echo "FAIL load test"; exit 1; }
 	grep 'READY' "$OUT/$2.log"
+	grep -q 'marth Loot Fix READY: all 7 seats installed, 5 engine ranges vanilla' "$OUT/$2.log" \
+		&& grep -q 'checks: 40 seats and 5 ranges, 0 refused' "$OUT/$2.log" \
+		&& grep -q 'seat verified S10 main-loop pass: command-queue run call: id 99406, 0x1888504' "$OUT/$2.log" \
+		&& grep -q 'installed S10 main-loop pass: command-queue run call at 0x1888504' "$OUT/$2.log" \
+		|| { echo "FAIL the load log does not show S10 verified and installed with 7 seats, 40 table rows and 5 ranges"; exit 1; }
 }
 
 # Exports and imports of a DLL. $1 = DLL, $2 = output file.
@@ -204,10 +214,10 @@ if [ "$DEV" = 1 ]; then
 	fi
 	echo "== load test of the dev DLL (no trigger file: behaves as the release DLL)"
 	load_test "$OUT/msvc-dev" loadtest-dev
-	grep -q '\[selftest\] table: 14 functions and globals and 14 ranges verified' "$OUT/loadtest-dev.log" \
+	grep -q '\[selftest\] table: 12 functions and globals and 12 ranges verified' "$OUT/loadtest-dev.log" \
 		|| { echo "FAIL the dev DLL did not verify its self-test table at load"; grep selftest "$OUT/loadtest-dev.log" | head; exit 1; }
 	grep -q '\[selftest\] ini: .* not found: no run' "$OUT/loadtest-dev.log" || { echo "FAIL the dev DLL did not report its trigger file"; exit 1; }
-	grep -q '\[selftest\] table: checked again after data load, functions and 14 ranges unchanged' "$OUT/loadtest-dev.log" \
+	grep -q '\[selftest\] table: checked again after data load, functions and 12 ranges unchanged' "$OUT/loadtest-dev.log" \
 		|| { echo "FAIL the dev DLL did not check its self-test table again after data load"; exit 1; }
 	grep -q '!!!! DEV BUILD — never ship' "$OUT/loadtest-dev.log" || { echo "FAIL the dev DLL's log does not say DEV BUILD"; exit 1; }
 	echo "ok   dev DLL: self-test table verified against the loaded exe, no trigger file, no run"

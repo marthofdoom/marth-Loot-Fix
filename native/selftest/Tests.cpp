@@ -71,7 +71,7 @@ namespace swl::selftest
 			c.wornPrev = c.wornBefore;
 			c.killQueued = KillQueues();
 			Kill(c.body);
-			// Queued (the usual case from the frame task): the life state below is still the living one; the death
+			// Queued (the usual case from the frame seat): the life state below is still the living one; the death
 			// begins at the next drain of the queue (4.3). SampleDeath notes the first frame it shows.
 			void* const actor = Fixture(c.body);
 			c.Step("kill frame=%llu queued=%d life=%u mask=%s", static_cast<unsigned long long>(c.frame), c.killQueued, actor ? LifeOf(actor) : 99u,

@@ -75,6 +75,11 @@ namespace swl::engine
 		void* const* equipManager = nullptr;
 		void* const* handleRegistry = nullptr;
 		void* const* dataHandler = nullptr;
+
+		// Read by the frame seat S10 (Docs/PLAN-THREADING.md 1.2): the id startup stores once on the thread that then
+		// runs the main loop, and the counter the main-loop pass increments once per finished pass.
+		const std::uint32_t* mainThreadId = nullptr;
+		const std::uint32_t* frameCounter = nullptr;
 	};
 
 	extern Functions g;

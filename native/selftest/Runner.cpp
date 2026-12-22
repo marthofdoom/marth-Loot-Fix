@@ -1,10 +1,12 @@
 #include "SelfTest.h"
 #include "SelfTest_internal.h"
 
+#include "Engine.h"
 #include "Patch.h"
 #include "Version.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -55,49 +57,57 @@ namespace swl::selftest
 		std::uint32_t               g_inWorld = 0;
 		bool                        g_worldSet = false;
 		Clock::time_point           g_start;
-		Clock::time_point           g_armedAt;
 
-		// The frame task's calls while armed or running (plan 3.4). SFSE 0.2.17 runs its tasks after every return of
-		// 0x28D7FD0, a deferred-command queue's execute that the engine calls from at least 16 sites: on the main
-		// thread from the main loop (0x1888504, 0x18892DD, 0x18892F0) and from other threads too. Only a call on the
-		// engine's main thread whose frame counter differs from the last such call steps the run. SFSE holds its
-		// task mutex around every call, so these counters are never touched by two threads at once.
-		struct TaskCalls
+		// The dev-only SFSE task's counts (OnTaskCall) and the frame seat's flag around its call of the original
+		// (InSeatOriginal), for FACT frameseat (Docs/PLAN-THREADING.md 7.2). SFSE runs its tasks after every run of a
+		// command queue (0x28D7FD0, 16 call sites), on the main thread and on others, under its task mutex, so one
+		// writer at a time; Tick reads them on the main thread, hence atomics. Counted from the task's registration.
+		struct TaskCounts
 		{
-			std::uint64_t all = 0;
-			std::uint64_t mainFrames = 0;  // stepped the run
-			std::uint64_t mainRepeat = 0;  // main thread, same engine frame as the last step
-			std::uint64_t other = 0;       // another thread
-			std::uint32_t threads[4]{};    // the first other threads seen
-			std::uint32_t threadCount = 0;
+			std::atomic<std::uint64_t> calls{ 0 };
+			std::atomic<std::uint64_t> main{ 0 };    // on the engine's main thread
+			std::atomic<std::uint64_t> other{ 0 };   // on another thread
+			std::atomic<std::uint64_t> atSeat{ 0 };  // per frame value: its first main-thread call was inside S10's own call
+			std::atomic<std::uint64_t> away{ 0 };    // ... was elsewhere (0x2912BF0, say: plan 2.3)
+			std::atomic<std::uint32_t> threads[4]{}; // the first other threads seen
+			std::atomic<std::uint32_t> threadCount{ 0 };
+			std::atomic<std::uint32_t> lastFrame{ 0 };
+			std::atomic<bool>          haveFrame{ false };
 		};
-		TaskCalls     g_task;
-		std::uint32_t g_lastEngineFrame = 0;
-		bool          g_haveEngineFrame = false;
+		TaskCounts        g_task;
+		std::atomic<bool> g_inSeat{ false };  // main thread writes, main-thread task calls read
+		const FrameGate*  g_gate = nullptr;   // the seat's gate, set by Tick
+		std::uint32_t     g_lastEngineFrame = 0;
+		bool              g_haveEngineFrame = false;
 
 		void NoteOtherThread(std::uint32_t id)
 		{
-			for (std::uint32_t i = 0; i < g_task.threadCount; ++i) {
-				if (g_task.threads[i] == id) {
+			const std::uint32_t n = g_task.threadCount.load(std::memory_order_relaxed);
+			for (std::uint32_t i = 0; i < n; ++i) {
+				if (g_task.threads[i].load(std::memory_order_relaxed) == id) {
 					return;
 				}
 			}
-			if (g_task.threadCount < std::size(g_task.threads)) {
-				g_task.threads[g_task.threadCount++] = id;
+			if (n < std::size(g_task.threads)) {
+				g_task.threads[n].store(id, std::memory_order_relaxed);
+				g_task.threadCount.store(n + 1, std::memory_order_release);
 			}
 		}
 
-		void FactTaskCalls()
+		void FactFrameSeat()
 		{
-			char threads[64] = "none";
+			char        threads[64] = "none";
 			std::size_t used = 0;
-			for (std::uint32_t i = 0; i < g_task.threadCount && used < sizeof(threads); ++i) {
-				const int n = std::snprintf(threads + used, sizeof(threads) - used, "%s%u", i ? "," : "", g_task.threads[i]);
-				used += n > 0 ? static_cast<std::size_t>(n) : 0;
+			const std::uint32_t n = g_task.threadCount.load(std::memory_order_acquire);
+			for (std::uint32_t i = 0; i < n && used < sizeof(threads); ++i) {
+				const int w = std::snprintf(threads + used, sizeof(threads) - used, "%s%u", i ? "," : "", g_task.threads[i].load(std::memory_order_relaxed));
+				used += w > 0 ? static_cast<std::size_t>(w) : 0;
 			}
-			Out("FACT frametask calls=%llu main.frames=%llu main.repeat=%llu other=%llu other.threads=%s main.thread=%u",
-				static_cast<unsigned long long>(g_task.all), static_cast<unsigned long long>(g_task.mainFrames),
-				static_cast<unsigned long long>(g_task.mainRepeat), static_cast<unsigned long long>(g_task.other), threads, EngineMainThread());
+			const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+			const auto a = [](const std::atomic<std::uint64_t>& v) { return static_cast<unsigned long long>(v.load(std::memory_order_relaxed)); };
+			Out("FACT frameseat calls=%llu frames=%llu same=%llu notmain=%llu task.calls=%llu task.main=%llu task.other=%llu task.threads=%s gate.atseat=%llu gate.away=%llu main.thread=%u",
+				u(g_gate ? g_gate->Calls() : 0), u(g_gate ? g_gate->Frames() : 0), u(g_gate ? g_gate->SameFrames() : 0), u(g_gate ? g_gate->NotMainCalls() : 0),
+				a(g_task.calls), a(g_task.main), a(g_task.other), threads, a(g_task.atSeat), a(g_task.away), EngineMainThread());
 		}
 
 		std::string Trim(std::string s)
@@ -253,10 +263,10 @@ namespace swl::selftest
 			g_index = g_plan.size();
 			const std::uint32_t left = Cleanup();
 			const DyingStats&   d = Dying();
-			// The mod's own "dying ... life1=<n> frames" counts clothes-job runs, one per frame-task call on any
-			// thread, not engine frames: FACT frametask gives the calls per engine frame.
-			Out("FACT dying n=%u min=%u max=%u open=%u unit=frametask.calls", d.n, d.min, d.max, d.open);
-			FactTaskCalls();
+			// The mod's own "dying ... life1=<n> frames" counts clothes-job runs, one per engine frame (the frame seat
+			// S10, Docs/PLAN-THREADING.md 5): the same unit as this run's life1.frames.
+			Out("FACT dying n=%u min=%u max=%u open=%u unit=engine.frames", d.n, d.min, d.max, d.open);
+			FactFrameSeat();
 			Summary(g_frame, Seconds());
 			if (left) {
 				Out("RUN end cleanup=left %u actors", left);
@@ -279,9 +289,9 @@ namespace swl::selftest
 			Out("RUN start build=%s tests=%zu home=%s away=%s probe=0 (DEV BUILD — never ship)", LOOTFIX_VERSION_TEXT, g_plan.size() + g_notBuilt.size(), g_ini.home.c_str(),
 				g_ini.away.c_str());
 			Out("this run spawns and kills actors next to the player and toggles tgm, tcai and tdetect: a test profile only, never a played save");
-			Out("the run steps only on the engine main thread %u, once per engine frame (0x58D5870); frame-task calls on other threads are counted, nothing else",
+			Out("the run steps in the frame seat S10 (0x1888504) on the engine main thread %u, once per engine frame (0x58D5870); the dev-only SFSE task only counts",
 				EngineMainThread());
-			FactTaskCalls();
+			FactFrameSeat();
 			Begin();
 		}
 	}
@@ -396,41 +406,53 @@ namespace swl::selftest
 		}
 		g_frame = 0;
 		g_inWorld = 0;
-		g_task = TaskCalls{};
 		g_haveEngineFrame = false;
-		g_armedAt = Clock::now();
 		g_state = State::Armed;
 		Out("armed: %zu tests; the run starts once the player has been in the world for %u frames in a row", g_plan.size(), g_ini.startFrames);
 	}
 
-	void Tick()
+	void OnTaskCall()
 	{
+		g_task.calls.fetch_add(1, std::memory_order_relaxed);
+		const std::uint32_t* const mainId = engine::g.mainThreadId;
+		const std::uint32_t* const counter = engine::g.frameCounter;
+		if (!mainId || !counter) {
+			return;
+		}
+		const std::uint32_t main = *mainId;
+		const std::uint32_t thread = GetCurrentThreadId();
+		if (main == 0 || thread != main) {
+			g_task.other.fetch_add(1, std::memory_order_relaxed);
+			NoteOtherThread(thread);
+			return;
+		}
+		g_task.main.fetch_add(1, std::memory_order_relaxed);
+		const std::uint32_t frame = *counter;
+		if (!g_task.haveFrame.load(std::memory_order_relaxed) || g_task.lastFrame.load(std::memory_order_relaxed) != frame) {
+			g_task.haveFrame.store(true, std::memory_order_relaxed);
+			g_task.lastFrame.store(frame, std::memory_order_relaxed);
+			(g_inSeat.load(std::memory_order_relaxed) ? g_task.atSeat : g_task.away).fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+
+	void InSeatOriginal(bool inside) { g_inSeat.store(inside, std::memory_order_relaxed); }
+
+	void Tick(const FrameGate& gate)
+	{
+		g_gate = &gate;
 		if (g_state != State::Armed && g_state != State::Running) {
 			return;
 		}
-		++g_task.all;
+		// The seat's gate already passed (main thread, a new engine frame). Kept as a second, fail-closed check.
 		if (!OnMainThread()) {
-			// Not the engine's main thread (plan 3.4): no engine call, no console line, no step. Only counted, and an
-			// armed run that never once got a main-thread call in the watchdog's time is called off (fail closed).
-			++g_task.other;
-			NoteOtherThread(GetCurrentThreadId());
-			const auto armed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - g_armedAt).count());
-			if (g_state == State::Armed && g_task.mainFrames == 0 && armed >= kWatchdogSeconds) {
-				Out("RUN not started: in %llu seconds the frame task never ran on the engine main thread (id %u)", static_cast<unsigned long long>(armed),
-					EngineMainThread());
-				FactTaskCalls();
-				g_state = State::Done;
-			}
 			return;
 		}
 		const std::uint32_t engineFrame = EngineFrame();
 		if (g_haveEngineFrame && engineFrame == g_lastEngineFrame) {
-			++g_task.mainRepeat;  // a second call in the same main-loop pass
 			return;
 		}
 		g_haveEngineFrame = true;
 		g_lastEngineFrame = engineFrame;
-		++g_task.mainFrames;
 		++g_frame;
 		if (g_state == State::Armed) {
 			g_inWorld = PlayerInWorld() ? g_inWorld + 1 : 0;

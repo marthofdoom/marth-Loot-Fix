@@ -59,7 +59,9 @@ Marks, as in `PLAN-V1.md`:
 | `Main.cpp`, `SFSEPlugin_Load`, after `VerifyAll(false)` | `selftest::VerifySeats(library, image)` | checks the table of 3.1 while the address library is still in memory |
 | `Main.cpp`, `ReadSettings` | `selftest::ReadIni(folder)`; if a run is asked for, `g_settings.logChecks = true` | trigger (2.1); the run needs the check lines |
 | `Main.cpp`, end of `OnDataLoaded` (after READY or after `Loud`) | `selftest::OnDataLoaded(installed)` | resolve addresses; arm the run |
-| `Main.cpp`, `FrameTask::Run`, last line | `selftest::Tick()` | one step per frame, after the mod's own jobs |
+| `Main.cpp`, `FrameSeat` (seat S10), after the mod's own jobs | `selftest::Tick(gate)` | one step per engine frame (`PLAN-THREADING.md` 4.5) |
+| `Main.cpp`, `FrameSeat`, around its call of 0x28D7FD0 | `selftest::InSeatOriginal(true/false)` | FACT frameseat `gate.atseat` / `gate.away` |
+| `Main.cpp`, dev-only SFSE permanent task | `selftest::OnTaskCall()` | counts only (atomics): no log, no engine call, no step |
 | `Log.cpp`, `Line`, after the line is formatted | `selftest::OnLogLine(text)` | the runner sees the mod's own lines without reading the file |
 | `Strip.cpp`, after `loot::g_removeItem(...)` | `selftest::NoteStripRemoval(actorId, formId, outHandle)` | the strip's out handle (section 5, "no world reference") |
 | `Version.h` | version text gets `-dev-selftest` | the first log line shows the build kind |
@@ -167,14 +169,15 @@ first bytes. Nothing here is written to, except the ST-D probe.
 | reference handle registry pointer | 883285 | 0x5E60380 | `void*` |
 | last-created list: count | 896581 | 0x5EB0D10 | `u32` |
 | last-created list: handles | 896583 | 0x5EB0D18 | `u32*` |
-| engine main thread id | 883601 | 0x5E71700 | `u32` (3.4) |
-| engine frame counter | 810311 | 0x58D5870 | `u32` (3.4) |
 | deferred-command drain lock owner | 923104 | 0x5F43DC8 | `u32` (3.4; was misread as the main thread id) |
 | kill defers off the drain | 810305 | 0x58D585E | `u8` (3.4) |
 | player handle | 883592 | 0x5E7171C | `u32` |
 | sell multiplier value | 908999 | 0x5EF7070 | `float` |
 
-Already in the mod's table and reused: `Actor::RemoveItem` entry
+Already in the mod's table and reused: the engine main thread id
+(883601, 0x5E71700) and the engine frame counter (810311, 0x58D5870),
+with their ranges (startup store 0x1898895, frame `inc` 0x1888ACC;
+moved there by `PLAN-THREADING.md` 4.1), `Actor::RemoveItem` entry
 0x19480B0 (seat S9; called at its entry, so S9 runs), MakeItemHandle,
 ReleaseItemHandle, the inventory lock, LookupFormByID, FindPerk,
 the player pointer, the keyword slots, the item-handle registry.
@@ -214,7 +217,7 @@ Offset added: reference handle `u32` at `+0x24` (**READ** 0x2B7074,
 
 - Commands on an actor are two lines: `prid <id>` then the command.
   **READ**: `prid` stores the selection at once (0x1EA666A).
-- **INFERRED**: `save`, `load` and `coc` work from the frame task as
+- **INFERRED**: `save`, `load` and `coc` work from the frame seat as
   they do when typed. The run detects the outcome by state (4.10,
   4.11) and marks the test INVALID on a timeout.
 
@@ -232,7 +235,8 @@ Offset added: reference handle `u32` at `+0x24` (**READ** 0x2B7074,
 
 ### 3.4 Thread
 
-Corrected after self-test run 1 (field): T00 compared the frame task's
+Corrected after self-test run 1 (field), and again for the frame seat
+S10 (`PLAN-THREADING.md`). T00 compared the frame task's
 thread with `*0x5F43DC8` and got `got=1160 want=0`. That global is not
 the main thread id.
 
@@ -251,42 +255,53 @@ the main thread id.
   the queue it was given (the console kill passes `*0x5E71728`, 4.3):
   vtable 0x4CB5EE8, run by 0x18CD2B0. 0x58D585E is 1 in the file; its
   only store (0x594719) puts back the value 0x5937C1 saved. So the
-  console kill made from the frame task is **always queued**; it runs at
+  console kill made from the frame seat (as from the old frame task) is
+  **always queued**; it runs at
   the next drain: on the main loop's pass 0x1888410 → 0x1885CB0 →
   0x18BD1D0 (0x1886508), or 0x18BD310 (0x1897178, 0x189B49A, ...).
 - **READ** the engine's main thread id is 0x5E71700 (id 883601): the
   startup code 0x1898870, called once from 0x188155B (the CRT's
   WinMain path 0x18814C0), stores `GetCurrentThreadId()` there
-  (0x1898895, its only store), and the same function then runs the main
-  loop 0x189D520 (0x1881564; it loops back at 0x189DEF0). The engine's
+  (0x1898895, its only store). The caller 0x18814C0 calls 0x1898870
+  (0x188155B) and then, on the same thread, the main loop 0x189D520
+  (0x1881564; it loops back at 0x189DEF0). The engine's
   own getter 0x1877790 returns it once the Main singleton 0x5E71710
   exists, else 0; the engine compares it at 0x186DFFC, 0x1EDCF16,
   0x569A56, 0x5B8DE9.
 - **READ** the frame counter 0x58D5870 (id 810311) is incremented once
   per main-loop pass at 0x1888ACC in 0x1888410, whose only caller is the
   main loop (0x189D7F6).
-- **READ (sfse_1_16_244.dll, the 0.2.17 loader's DLL, binary only)**
+- **READ (sfse_1_16_244.dll, SFSE 0.2.21, binary only; earlier text
+  said 0.2.17, a label error: the DLL's version resource says 0.2.21 and
+  the logs print `SFSE 00020150`)**
   SFSE detours the entry of 0x28D7FD0, a deferred-command queue's
   execute (write lock on the queue, run its commands 0x28D7BD0, then
   0x28D7F40). Its hook calls the original, then, under its own
   `std::mutex` (`_Mtx_lock`), runs every permanent task and then the
   one-shot tasks. It does not look at the queue or the thread. The
   engine calls 0x28D7FD0 from 16 sites with different queues: from the
-  main loop on the main thread (0x1888504 in 0x1888410, 0x18892DD and
-  0x18892F0 in 0x18891E0) and from functions reached through job
+  main loop on the main thread (0x1888504 in the pass 0x1888410;
+  0x18892DD and 0x18892F0 in 0x18891E0, which the main loop calls at
+  0x189D7FF, 0x189DA57 and 0x189DD3D) and from functions reached through job
   dispatch (0x18A2BB0, 0x18A1820 → 0x187F9D0 → 0x1896280 at 0x1896D14,
   ...). So `AddTaskPermanent`'s "every frame on the main thread" is not
-  what 0.2.17 does: the task runs several times a frame, on the main
+  what 0.2.21 does: the task runs several times a frame, on the main
   thread and on other threads, never two at once. Field: probe run 1
   saw the first call on "Main", probe run 2 on 1236 ("Main" was 1000),
   self-test run 1 ran T00 on 1160 (the BSJobs range in both probe runs).
-- **Self-test.** `Tick` steps the run only when `GetCurrentThreadId()`
+- **Self-test (since the frame seat S10, `PLAN-THREADING.md` 4.5).**
+  The mod's jobs and `Tick` run in the frame seat S10 (0x1888504, the
+  first call of the pass), behind its gate: `GetCurrentThreadId()`
   equals `*0x5E71700` (non-zero) and `*0x58D5870` differs from the last
-  step: once per engine frame, on the main thread. Other calls are only
-  counted (`FACT frametask calls= main.frames= main.repeat= other=
-  other.threads=` at the run's start and end). An armed run that gets
-  no main-thread call for 600 s stops with `RUN not started`. Self-test
-  frames are engine frames.
+  run. `Tick` keeps the same test as a second, fail-closed check. The
+  dev DLL alone still registers an SFSE permanent task; it only counts,
+  with atomics (`FACT frameseat`, section 9). The old "RUN not started"
+  watchdog for an armed run with no main-thread call is gone: nothing
+  may log from the task. Self-test frames are engine frames.
+  (Before S10, `Tick` ran in the task and counted `FACT frametask
+  calls= main.frames= main.repeat= other= other.threads=`; `main.repeat`
+  counted main-thread calls that saw the same counter value as the last
+  step, not necessarily the same pass.)
 - **Preflight.** T00 `main.thread`: `GetCurrentThreadId()` equals
   `*0x5E71700` and it is not 0 (fail closed; the gate makes it hold, the
   check guards the gate). `FACT kill.route queued= defers= drain.owner=
@@ -299,11 +314,12 @@ the main thread id.
   0, queued 1)"). `FACT death` gains `queued=` and `queue.frames=`
   (kill line to death start); `worn.frame` still counts from the kill
   line, `life1.frames` counts engine frames in life state 1.
-- **The mod's own frame counts are calls.** The clothes job's
-  `dying ... life1=<n> frames` and its waits (600, 15, 300), the repair
-  job's tries and the sell perk's 600 count frame-task calls, which are
-  more than frames. `FACT dying` is marked `unit=frametask.calls`; FACT
-  frametask gives the ratio.
+- **The mod's own frame counts are engine frames** (since S10). The
+  clothes job's `dying ... life1=<n> frames` and its waits (600, 15,
+  300), the repair job's tries and the sell perk's 600 count runs of the
+  frame seat, one per engine frame. `FACT dying` is marked
+  `unit=engine.frames`, the unit of `life1.frames`. (Under the SFSE task
+  they counted task calls, 3 to 5 a frame.)
 
 ---
 
@@ -720,9 +736,9 @@ own check lines between a test's `BEGIN` and `ROW`.
 ```
 FACT death id=<id> queued=<0|1> queue.frames=<n|none> life1.frames=<n> worn.before=<0|1> worn.frame=<n|none> worn.life=<1|2|none>
 FACT kill.route queued=<0|1> defers=<0|1> drain.owner=<thread id> thread=<thread id>
-FACT frametask calls=<n> main.frames=<n> main.repeat=<n> other=<n> other.threads=<ids|none> main.thread=<id>
+FACT frameseat calls=<n> frames=<n> same=<n> notmain=<n> task.calls=<n> task.main=<n> task.other=<n> task.threads=<ids|none> gate.atseat=<n> gate.away=<n> main.thread=<id>
 FACT loot.order cache=<hex> ... literal=07 0E 1C 18 18 held=<0|1>
-FACT dying n=<count> min=<n> max=<n> open=<n> unit=frametask.calls
+FACT dying n=<count> min=<n> max=<n> open=<n> unit=engine.frames
 FACT unconscious life=<n>
 FACT bleedout life=<n>
 FACT resurrect suits.before=<n> suits.after=<n> clothes.before=<n> clothes.after=<n>
@@ -742,11 +758,11 @@ digits, as in the mod's own lines.
 ## 10. Traps
 
 - **Main thread only.** Every self-test call runs in `Tick`, which the
-  frame task calls, and `Tick` steps only on the engine's main thread
-  (3.4). The frame task itself, and with it the mod's jobs, the log tap
-  and the strip tap, also runs on other threads (SFSE 0.2.17, 3.4),
-  never two calls at once (SFSE's task mutex). The ST-D probe is the
-  one piece outside the frame task: ring push only, no log, no allocation.
+  frame seat S10 calls after the mod's jobs, on the engine's main thread
+  once per engine frame (3.4). The log tap and the strip tap run there
+  too. Outside the seat: the dev-only SFSE task (`OnTaskCall`, any
+  thread, atomics only) and the ST-D probe (ring push only). Neither
+  logs or allocates.
 - **Do not disturb the mod's jobs.** `Tick` runs after them. It never
   calls `StripHidden`, the clothes job or the repair job. It never
   writes a mask cache. It reads with the same helpers the mod uses.

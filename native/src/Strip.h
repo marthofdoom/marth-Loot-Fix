@@ -6,7 +6,7 @@
 // hat). Such a piece is taken off and deleted: not dropped, not moved anywhere, no theft. Gear only lootable if seen.
 namespace swl::strip
 {
-	// Main thread only, with no inventory lock held. Runs only at a death this mod saw (the clothes job, after S7);
+	// Main thread only (the clothes job in the frame seat S10), with no inventory lock held. Runs only at a death this mod saw (the clothes job, after S7);
 	// bodies that died before the mod was installed are not stripped. deathMask 0 does nothing. Returns the bits of
 	// what was removed (1 suit, 2 helmet, 4 pack). Idempotent: a second call finds nothing hidden and worn.
 	std::uint32_t StripHidden(void* actor, std::uint32_t deathMask);

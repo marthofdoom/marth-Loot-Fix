@@ -2,13 +2,18 @@
 //
 // SFSEPlugin_Load reads the INI, checks every seat, called function, global and engine range against the game, and
 // prepares the patches; it writes nothing. At PostDataLoad (all SFSE plugins and all game data are loaded) it resolves
-// the game data, looks for mods that do the same job, checks the code once more and then installs all six seats,
+// the game data, looks for mods that do the same job, checks the code once more and then installs all seven seats,
 // or none.
+//
+// The per-frame jobs (log drain, strip and clothes, mask repair, sell perk) run in the frame seat S10 (FrameSeat
+// below, Docs/PLAN-THREADING.md): on the engine's main thread, once per engine frame, at the top of the main-loop pass.
+// The release registers no SFSE task.
 #include "AddressLibrary.h"
 #include "Clothes.h"
 #include "Eligible.h"
 #include "Engine.h"
 #include "Events.h"
+#include "FrameGate.h"
 #include "Game.h"
 #include "Log.h"
 #include "Loot.h"
@@ -27,6 +32,7 @@
 
 #include "PluginAPI.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -61,7 +67,9 @@ namespace
 		PlannedWrite             writes[kHookCount];
 		bool                     planned = false;  // Load succeeded; PostDataLoad installs
 		bool                     installed = false;
-		const SFSETaskInterface* tasks = nullptr;
+#ifdef LOOTFIX_DEV_SELFTEST
+		const SFSETaskInterface* tasks = nullptr;  // dev build only: the counting task of FACT frameseat
+#endif
 	};
 
 	State g_state;
@@ -182,7 +190,7 @@ namespace
 	}
 
 	// Seats, called functions and globals; then the engine ranges. One line each, even after the first failure.
-	// `again`: the check after data load, of the six patch sites and the ranges only, with only failures logged.
+	// `again`: the check after data load, of the seven patch sites and the ranges only, with only failures logged.
 	// (The called functions are not patched by this plugin; they were checked at load.)
 	bool VerifyAll(bool again)
 	{
@@ -212,6 +220,80 @@ namespace
 		return bad == 0;
 	}
 
+	// ---------------------------------------------------------------- S10, the frame seat (Docs/PLAN-THREADING.md 2)
+	//
+	// The hook of the first call of the main-loop pass 0x1888410, at 0x1888504: the run of the command queue Main +
+	// 0x200, 0x28D7FD0 (rcx = the queue, a bool back that the pass does not read). It calls that original first, so
+	// SFSE's task hook (a detour of 0x28D7FD0's entry) and every other plugin's SFSE task still run, inside that call,
+	// and it returns the original's value. Then, outside SFSE's task mutex and before the pass posts either of its job
+	// phases, the gate decides, and on Run the jobs run.
+	//
+	// Boundary: this is the only hook that logs, allocates or takes engine locks, and only because it runs the jobs on
+	// the engine's main thread at a point where nothing is held and no job phase of the pass runs (plan 2.2). Its body
+	// is the gate (GetCurrentThreadId and two loads) and, on Run only, the jobs. Every other hook (S1, S1b, S5, S6, S7,
+	// S9) never logs, allocates or locks: it pushes to a fixed ring that the jobs empty here. After load, every log
+	// line comes from here (log::Line is single-threaded).
+	using RunQueueFn = bool (*)(void* queue);
+	RunQueueFn        g_runQueue = nullptr;  // the call site's callee 0x28D7FD0, filled by Plan
+	FrameGate         g_gate;                // main loop thread only
+	bool              g_firstRunLogged = false;
+	std::atomic<bool> g_notMainLogged{ false };
+	bool              g_jobsStopped = false;  // a job threw: no more jobs this session
+
+	void RunJobs()
+	{
+		events::Drain();
+		clothes::RunClothesJob();  // first: a new body is stripped before the repair job stores a mask for it
+		mask::RunRepairJob();
+		sellperk::OnFrame();
+#ifdef LOOTFIX_DEV_SELFTEST
+		selftest::Tick(g_gate);
+#endif
+	}
+
+	bool FrameSeat(void* queue) noexcept
+	{
+#ifdef LOOTFIX_DEV_SELFTEST
+		selftest::InSeatOriginal(true);  // FACT frameseat gate.atseat: the dev task sees this call as S10's own
+#endif
+		const bool result = g_runQueue(queue);
+#ifdef LOOTFIX_DEV_SELFTEST
+		selftest::InSeatOriginal(false);
+#endif
+		const std::uint32_t thread = GetCurrentThreadId();
+		const std::uint32_t mainId = *engine::g.mainThreadId;
+		const std::uint32_t frame = *engine::g.frameCounter;
+		switch (g_gate.Step(mainId, thread, frame)) {
+		case FrameGate::Result::NotMain:
+			// Cannot happen by reading (plan 1.2, 1.3): the pass runs only on the main loop's thread. Fail closed.
+			if (!g_notMainLogged.exchange(true)) {
+				log::Line("!!!! frame seat: called on thread %u, the engine main thread is %u: the jobs do not run", thread, mainId);
+			}
+			return result;
+		case FrameGate::Result::SameFrame:
+			return result;  // a pass abandoned before its increment: this frame already ran
+		case FrameGate::Result::Run:
+			break;
+		}
+		if (!g_firstRunLogged) {
+			g_firstRunLogged = true;
+			if (g_settings.logChecks) {
+				log::Line("frame seat: first run on thread %u (engine main thread), engine frame %u", thread, frame);
+			}
+		}
+		if (g_jobsStopped) {
+			return result;
+		}
+		try {
+			RunJobs();
+		} catch (...) {
+			// No exception may leave the hook into the engine's main loop (plan 8).
+			g_jobsStopped = true;
+			log::Line("!!!! frame seat: a job failed (C++ exception): no hidden-gear strip, no clothes, no mask repair, no sell perk until the game restarts");
+		}
+		return result;
+	}
+
 	struct HookTarget
 	{
 		void*  function;
@@ -232,6 +314,8 @@ namespace
 			return { reinterpret_cast<void*>(&clothes::DropRoll), reinterpret_cast<void**>(&clothes::g_dropRoll) };
 		case kSeat_S6:
 			return { reinterpret_cast<void*>(&loot::TakeAllItem), reinterpret_cast<void**>(&loot::g_takeAllItem) };
+		case kSeat_Frame:
+			return { reinterpret_cast<void*>(&FrameSeat), reinterpret_cast<void**>(&g_runQueue) };
 		default:
 			return { nullptr, nullptr };
 		}
@@ -360,22 +444,18 @@ namespace
 		return nullptr;
 	}
 
-	struct FrameTask final : SFSETaskInterface::ITaskDelegate
-	{
-		void Run() override
-		{
-			events::Drain();
-			clothes::RunClothesJob();  // first: a new body is stripped before the repair job stores a mask for it
-			mask::RunRepairJob();
-			sellperk::OnFrame();
 #ifdef LOOTFIX_DEV_SELFTEST
-			selftest::Tick();
-#endif
-		}
+	// Dev build only: an SFSE permanent task that only counts, with atomics, for FACT frameseat (Docs/PLAN-THREADING.md
+	// 4.5). SFSE runs it on any thread that runs a command queue, under its task mutex: no log line, no engine call, no
+	// step of the run.
+	struct CountTask final : SFSETaskInterface::ITaskDelegate
+	{
+		void Run() override { selftest::OnTaskCall(); }
 		void Destroy() override {}
 	};
 
-	FrameTask g_frameTask;
+	CountTask g_countTask;
+#endif
 
 	void FreeLibrary_()
 	{
@@ -430,11 +510,11 @@ namespace
 		for (std::uint32_t i = 0; i < kHookCount; ++i) {
 			log::Line("installed %s at 0x%X", kSeats[i].name, kSeats[i].At());
 		}
+#ifdef LOOTFIX_DEV_SELFTEST
 		if (g_state.tasks) {
-			g_state.tasks->AddTaskPermanent(&g_frameTask);
-		} else {
-			log::Line("!!!! no SFSE task interface: no hidden-gear strip, no clothes, no mask repair");
+			g_state.tasks->AddTaskPermanent(&g_countTask);
 		}
+#endif
 		log::Line("marth Loot Fix READY: all %u seats installed, %u engine ranges vanilla, clothes %s, take all %s worn gear, check lines %s",
 			static_cast<std::uint32_t>(kHookCount), static_cast<std::uint32_t>(kRangeCount), g_settings.giveClothes ? "on" : "off",
 			g_settings.takeAllTakesWornGear ? "takes" : "leaves", g_settings.logChecks ? "on" : "off");
@@ -464,7 +544,7 @@ extern "C" __declspec(dllexport) SFSEPluginVersionData SFSEPlugin_Version = {
 	0,
 };
 
-// Returns false only while nothing of ours is reachable from the game: no patch, no listener, no task.
+// Returns false only while nothing of ours is reachable from the game: no patch, no listener.
 extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 {
 	FreeLibrary_();
@@ -519,7 +599,9 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 	const PluginHandle handle = sfse->GetPluginHandle();
 	const auto*        trampoline = static_cast<const SFSETrampolineInterface*>(sfse->QueryInterface(kInterface_Trampoline));
 	const auto*        messaging = static_cast<const SFSEMessagingInterface*>(sfse->QueryInterface(kInterface_Messaging));
+#ifdef LOOTFIX_DEV_SELFTEST
 	g_state.tasks = static_cast<const SFSETaskInterface*>(sfse->QueryInterface(kInterface_Task));
+#endif
 	if (!trampoline || !messaging) {
 		return RefuseAtLoad("SFSE gave no trampoline or messaging interface");
 	}

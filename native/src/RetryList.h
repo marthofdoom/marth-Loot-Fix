@@ -12,7 +12,7 @@ namespace swl
 	};
 
 	// The repair job's pending list (main thread only). One entry per actor, oldest first; full = the oldest goes.
-	// An entry is tried once per frame until the job says it is done, and dropped after kMaxTries tries.
+	// An entry is tried once per engine frame (the frame seat S10) until the job says it is done, and dropped after kMaxTries tries.
 	class RetryList
 	{
 	public:

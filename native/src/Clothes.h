@@ -16,7 +16,7 @@ namespace swl::clothes
 	// After data load: resolves and checks the pools. Returns how many usable forms there are in all.
 	std::uint32_t ResolvePools();
 
-	// Main thread.
+	// Main thread, once per engine frame (the frame seat S10).
 	void RunClothesJob();
 
 	// Main thread: a death of this actor is queued whose hidden-gear strip has not been decided yet. The repair job

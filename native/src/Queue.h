@@ -7,7 +7,7 @@ namespace swl
 {
 	// Bounded multi-producer, single-consumer queue in static storage. Push never waits and never allocates, so it
 	// may be called under engine locks on any thread; when the ring is full the item is dropped and counted.
-	// Pop is for the one consumer (the main thread).
+	// Pop is for the one consumer (the main thread, in the frame seat S10).
 	template <class T, std::size_t Capacity>
 	class MpscQueue
 	{

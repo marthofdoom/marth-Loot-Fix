@@ -208,7 +208,7 @@ Anything but success removes nothing the strip chose and leaves the bit out of i
 
 So a body that died in a breathable interior (mask 0x18, suit worn) loses suit, helmet and pack and keeps the look it died with (its clothes, or skin if it had none); a helmet hidden under a hat with the suit shown is removed. The strip runs only at a death this mod saw (S7 and the clothes job). Bodies from before the mod are not stripped (rule 7; fix rounds 1 and 2 had a "load strip" for them, removed in fix round 3). The strip is idempotent: a second call finds nothing hidden and worn.
 
-**Clothes job** (main thread, per-frame task, run before the repair job), one job per queued body, kept for up to 300 frames after the strip decision (up to 600 more frames before it while a body with no known mask is still dying):
+**Clothes job** (main thread, frame seat S10, run before the repair job), one job per queued body, kept for up to 300 frames after the strip decision (up to 600 more frames before it while a body with no known mask is still dying):
 
 1. Skip unless `Eligible`. Run the strip once. Then stop unless `bGiveClothes`.
 2. Walk the list. `suit` = a worn ARMO with the suit keyword. `apparel` = any ARMO entry, worn or carried, whose form has the body-apparel keyword (slot 0x5F00908). Form keyword test: `form+0x230`, vfunc +8, as at 0x18E5826.
@@ -262,7 +262,7 @@ Other mods' factions (PoI Faction Diversity was checked: it adds no ARMO) wear v
 `PLAN-SELL-PRICE.md` describes an optional ESM with one perk that lowers the sell price of gear. The perk has to reach the player without a script and without overriding the Player record. The DLL can do that, and only when that ESM is loaded:
 
 - **READ** the Papyrus `Actor.AddPerk` native is 0x1FC48E0 (id 116659). Its work is one call: 0x1954810 (id 101220, first bytes `48 89 5C 24 08 44 88 4C`), `(Actor*, BGSPerk*, u8 0, u8 5, bool 1)`. That function takes the actor's perk lock itself (`actor+0x36C`) and finds an existing entry with 0x1955080 (id 101224), `entry* (Actor*, BGSPerk*)`. The meaning of the constants 0 and 5 is **INFERRED** (rank and a source code); they are passed as the native passes them.
-- Safe moment: the per-frame main-thread task, once the player pointer is set and the player is not being loaded (same readiness idea as the repair job: try each frame until it succeeds once per session). Add only when 0x1955080 returns null. Perks are saved with the player, so later sessions find it already there.
+- Safe moment: the frame seat S10 (main thread, once per engine frame), once the player pointer is set and the player is not being loaded (same readiness idea as the repair job: try each frame until it succeeds once per session). Add only when 0x1955080 returns null. Perks are saved with the player, so later sessions find it already there.
 - **Not pinned**: how to find the perk form of an optional file. Its form id depends on the load order, and no lookup by file name or editor id has been read yet. That one read (or a fixed, reserved form id agreed with the ESM's generator) is owed before this part is coded. Until then the DLL does nothing here and logs nothing.
 - If the ESM is absent the DLL behaves exactly as described everywhere else in this plan.
 
@@ -286,7 +286,7 @@ Recorded decision: if "Loot Worn Armor" (Nexus 16455) or "Stripping Armor" (Nexu
 
 1. **By name.** Two INI keys, `sRivalDlls` and `sRivalPlugins`, hold file names. At `PostDataLoad` (all SFSE plugins are loaded by then) each DLL name is tested with `GetModuleHandleW`; each plugin name is looked for as an active line in the game's `Plugins.txt`. The shipped defaults must be filled in from the two mods' public file lists before release; that is a look at a download page, not at their code.
 2. **By effect on data.** After data load, if `HumanRace` already carries the `ShowWornItemsKeyword` (slot 0x5EFCB78), some plugin has made worn gear lootable by data: stand down.
-3. **By effect on code.** The seat check already refuses to install over changed bytes at any of the six seats, which catches a DLL that patched the same places.
+3. **By effect on code.** The seat check already refuses to install over changed bytes at any of the seven seats, which catches a DLL that patched the same places.
 
 ---
 
@@ -302,7 +302,11 @@ All code seats are verified id, then RVA, then bytes, then (for call sites) the 
 | S9 | entry detour | id 101136 = 0x19480B0 | `48 89 5C 24 10` | `u32* (Actor*, u32*, RemoveItemData*)` |
 | S7 | call site | id 100459 + 0x10D = 0x18DA76D | `E8 9E 01 00 00` | id 100460 `u32 (Ctx*, InventoryItem*)`; `Ctx+0` = Actor* |
 | S6 | call site | id 113690 + 0x2C2 = 0x1EAF3D2 | `E8 89 7B 00 00` | id 113792 `u32 (list*, cursor*, ctx*)` |
-**OBSERVED**: S1, S5, S6, S7 and S9 were installed as pass-through probes next to Engine Fixes without trouble; the S1b site was verified but not written. Fix round 3 removed seat SL (the process-load call at 0x19180CE): it served only bodies from before the mod (3.3). 37 entries are verified at load (6 seats, 20 called functions, 11 globals) and 3 engine ranges; the 6 seats and the ranges again after data load.
+| S10 | call site | id 99406 + 0xF4 = 0x1888504 | `E8 C7 FA 04 01` | id 139493 `bool (queue*)`: the command-queue run of the main-loop pass; the jobs run here (`PLAN-THREADING.md`) |
+
+**OBSERVED**: S1, S5, S6, S7 and S9 were installed as pass-through probes next to Engine Fixes without trouble; the S1b site was verified but not written. Fix round 3 removed seat SL (the process-load call at 0x19180CE): it served only bodies from before the mod (3.3). The threading fix (`PLAN-THREADING.md`) added S10, the engine main thread id 0x5E71700 (id 883601), the engine frame counter 0x58D5870 (id 810311) and two ranges (the startup store 0x1898895, the frame `inc` 0x1888ACC). 40 entries are verified at load (7 seats, 20 called functions, 13 globals) and 5 engine ranges; the 7 seats and the ranges again after data load. S10 is the last seat: written last, undone first. Not yet OBSERVED in a game.
+
+**Frames.** Every "frame" in this plan is an engine frame: one main-loop pass that reaches its frame-counter `inc` (0x1888ACC). The jobs run once per engine frame, in S10, on the engine's main thread. No pass runs during a loading screen or while the window is not active; passes run in menus, also pausing ones (`PLAN-THREADING.md` 5). Before S10 the jobs ran in an SFSE permanent task, which SFSE 0.2.21 runs after every command-queue run on any thread, about 3 to 5 times a frame (game run 1: 600 "frames" lasted 2.6 s).
 
 Engine functions called (first bytes checked before first use):
 
@@ -404,7 +408,7 @@ Stage 1 is the riskiest claim (a corpse draws skin and clothes once its mask is 
 
 **Stage 4: options.**
 11. `Settings.h/.cpp`: the INI. S6 in `Loot.cpp`.
-12. `Main.cpp`: wiring, the per-frame task, the rival check of 3.11, one summary line at start.
+12. `Main.cpp`: wiring, the frame seat S10 (`FrameGate.h`; formerly an SFSE per-frame task), the rival check of 3.11, one summary line at start.
 13. The probe code stays in the tree behind a build flag and is off in the release build.
 
 ---
@@ -417,7 +421,7 @@ Stage 1 is the riskiest claim (a corpse draws skin and clothes once its mask is 
 - **READ** it also polls the player's cached mask. Not our concern.
 
 **Other traps.**
-- No SFSE save or load message exists in 0.2.21. Anything that needs "after the load" must be a per-actor test in the per-frame task (3.3).
+- No SFSE save or load message exists in 0.2.21. Anything that needs "after the load" must be a per-actor test in the jobs of the frame seat S10 (3.3).
 - S5's rule must stay idempotent and must never use state of its own: the engine stores its result and feeds it back as the next input.
 - The repair job must not drop an actor just because it is not yet dead-and-ready. Retry, then expire.
 - Do not add to an inventory inside a loot call. The quick-loot and transfer code holds pointers to entries across `RemoveItem`. All adding is done by the clothes job on the main thread.
@@ -432,7 +436,7 @@ Stage 1 is the riskiest claim (a corpse draws skin and clothes once its mask is 
 - Game update: ids resolve to other RVAs or bytes differ; same stand-down.
 - Public repository: no personal paths, names or long listings in docs or logs.
 
-**Threading summary.** S1, S1b: any thread, any lock, reads only. S5: any thread; calls `WornCount` as the engine does; for a dying body pushes a raw-mask note, and for a body whose cache differs a repair request (lock-free rings; the jobs are the only readers). S7: death thread, read lock held, queue push only. S9: caller's thread, takes the write lock (recursive). S6: main thread, sets a thread-local. Jobs: main thread.
+**Threading summary.** S1, S1b: any thread, any lock, reads only. S5: any thread; calls `WornCount` as the engine does; for a dying body pushes a raw-mask note, and for a body whose cache differs a repair request (lock-free rings; the jobs are the only readers). S7: death thread, read lock held, queue push only. S9: caller's thread, takes the write lock (recursive). S6: main thread, sets a thread-local. S10: the engine's main thread at the top of the main-loop pass, after the original command-queue run (so after SFSE's tasks and outside SFSE's task mutex), before the pass's job phases; gate: main thread id and a new engine frame. Jobs: there, once per engine frame. Only S10 logs, allocates or takes engine locks after load; the other seats push to rings only.
 
 ---
 

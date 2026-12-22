@@ -1,9 +1,10 @@
 // Runs on Linux, without the game. Checks every seat, called function, global and engine range in Seats.cpp against
 // Starfield.exe and the address library with the same code the plugin uses, checks that wrong input is refused, and
 // tests the parts of the plugin that are plain logic: the rule for the dead, Eligible, the S9 entry search, the
-// repair list, the queues, the INI and the suit table.
+// repair list, the queues, the frame seat's gate, the INI and the suit table.
 #include "AddressLibrary.h"
 #include "Eligible.h"
+#include "FrameGate.h"
 #include "Game.h"
 #include "IdTable.h"
 #include "LootSearch.h"
@@ -263,15 +264,11 @@ static void TestSeats(const char* exePath, const char* libPath)
 		const auto direct = [&](std::uint32_t site, std::uint32_t target) {
 			return site + 5 <= imageSize && image[site] == 0xE8 && ripAt(site, 1, 5) == target;
 		};
-		const std::uint32_t mainId = stRva(selftest::kSt_EngineMainThread), drainOwner = stRva(selftest::kSt_DrainOwner);
+		const std::uint32_t mainId = kSeats[kData_EngineMainThread].rva, drainOwner = stRva(selftest::kSt_DrainOwner);
 		Check(ripAt(0x18BEC3F, 2, 7) == stRva(selftest::kSt_KillDefers) && image[0x18BEC45] == 0 && ripAt(0x18BEC52, 2, 6) == drainOwner &&
 		          ripAt(0x18BEC4C, 2, 6) == ripAt(0x1898895, 2, 6),
 			"self-test: the kill tests [0x58D585E] and then GetCurrentThreadId() against the drain lock owner 0x5F43DC8 (same import as the startup store)");
-		Check(ripAt(0x189889B, 2, 6) == mainId && ripAt(0x1877799, 3, 7) == mainId && direct(0x188155B, 0x1898870) && direct(0x1881564, 0x189D520) &&
-		          image[0x189DEF0] == 0xE9 && ripAt(0x189DEF0, 1, 5) == 0x189D580,
-			"self-test: startup (0x188155B) stores GetCurrentThreadId() to 0x5E71700, then the same thread runs the main loop 0x189D520 (loops back at 0x189DEF0)");
-		Check(ripAt(0x1888ACC, 2, 6) == stRva(selftest::kSt_EngineFrame) && direct(0x189D7F6, 0x1888410),
-			"self-test: the main loop's pass 0x1888410 (0x189D7F6) increments the frame counter 0x58D5870");
+		Check(ripAt(0x1877799, 3, 7) == mainId, "self-test: the engine's getter 0x1877790 returns 0x5E71700");
 		Check(ripAt(0x18BD322, 3, 7) == drainOwner && direct(0x18BD32E, 0x22C8D10) && image[0x22C8DC7] == 0x89 && image[0x22C8DC8] == 0x2E &&
 		          ripAt(0x18BD3B7, 2, 10) == drainOwner,
 			"self-test: the drain 0x18BD310 write-locks 0x5F43DC8 (owner stored at 0x22C8DC7) and clears the owner at 0x18BD3B7");
@@ -291,8 +288,64 @@ static void TestSeats(const char* exePath, const char* libPath)
 				ownerStores += target == drainOwner ? 1u : 0u;
 			}
 			Check(mainStores == 1 && ownerStores == 2,
-				"self-test: 0x5E71700 has one store in .text (startup, 0x189889B); 0x5F43DC8 only the two drains' owner clears (0x18BD2B4, 0x18BD3B7)");
+				"0x5E71700 has one store in .text (startup, 0x189889B); 0x5F43DC8 only the two drains' owner clears (0x18BD2B4, 0x18BD3B7)");
 		}
+	}
+
+	// The frame seat S10 (Docs/PLAN-THREADING.md 1.2, 1.3, 2.3 and 4.4), on the file.
+	{
+		const auto rel = [&](std::uint32_t site, std::uint32_t at, std::uint32_t length) {
+			std::int32_t r = 0;
+			if (site + length <= imageSize) {
+				std::memcpy(&r, image.data() + site + at, 4);
+			}
+			return static_cast<std::uint32_t>(static_cast<std::int64_t>(site) + length + r);
+		};
+		const auto direct = [&](std::uint32_t site, std::uint32_t target) { return site + 5 <= imageSize && image[site] == 0xE8 && rel(site, 1, 5) == target; };
+		const auto bytesAt = [&](std::uint32_t rva, std::initializer_list<std::uint8_t> b) {
+			return rva + b.size() <= imageSize && std::memcmp(image.data() + rva, b.begin(), b.size()) == 0;
+		};
+		const Seat&         seat = kSeats[kSeat_Frame];
+		const std::uint32_t pass = seat.rva, passEnd = 0x18891E0, runQueue = seat.targetRva;
+		Check(seat.At() == 0x1888504 && seat.id == 99406 && pass == 0x1888410 && seat.targetId == 139493 && runQueue == 0x28D7FD0 &&
+		          kHookCount == kSeat_Frame + 1,
+			"S10: id 99406 0x1888410 + 0xF4 = 0x1888504 calls id 139493 0x28D7FD0; it is the last hook (written last, undone first)");
+		// Every E8 / E9 rel32 in .text (0x1000 to 0x3A3F96C) that names the pass or the queue run.
+		std::vector<std::uint32_t> passRefs, runRefs, runRefsInPass;
+		for (std::uint32_t at = 0x1000; at + 5 < 0x3A3F96C && at + 5 < imageSize; ++at) {
+			if (image[at] != 0xE8 && image[at] != 0xE9) {
+				continue;
+			}
+			const std::uint32_t target = rel(at, 1, 5);
+			if (target == pass) {
+				passRefs.push_back(at);
+			}
+			if (target == runQueue) {
+				runRefs.push_back(at);
+				if (at >= pass && at < passEnd) {
+					runRefsInPass.push_back(at);
+				}
+			}
+		}
+		Check(passRefs.size() == 1 && passRefs[0] == 0x189D7F6 && image[0x189D7F6] == 0xE8,
+			"S10: .text has exactly one reference to the pass 0x1888410, the main loop's call at 0x189D7F6");
+		Check(runRefsInPass.size() == 1 && runRefsInPass[0] == seat.At() && runRefs.size() == 16,
+			"S10: the pass 0x1888410-0x18891E0 references 0x28D7FD0 once, at 0x1888504 (16 references in all of .text)");
+		Check(direct(0x1888665, 0x18A2D60) && bytesAt(0x1888ACC, { 0xFF, 0x05 }) && direct(0x1889115, 0x1885CB0) && seat.At() < 0x1888665 &&
+		          0x1888665 < 0x1888ACC && 0x1888ACC < 0x1889115,
+			"S10: in the pass the seat 0x1888504 comes before the first job post 0x1888665 (0x18A2D60), the inc 0x1888ACC and 0x1885CB0 at 0x1889115");
+		Check(bytesAt(0x18884F5, { 0x49, 0x8B, 0xCD, 0xE8, 0x93, 0xF7, 0xFF, 0xFF, 0x49, 0x8D, 0x8D, 0x00, 0x02, 0x00, 0x00 }) && direct(0x18884F8, 0x1887C90),
+			"S10: before the seat: mov rcx, r13; call 0x1887C90 (frame time); lea rcx, [r13 + 0x200] (0x18884F5-0x1888504)");
+		const Range& count = kRanges[kRange_FrameCount];
+		const Range& store = kRanges[kRange_MainThreadStore];
+		Check(count.At() == 0x1888ACC && count.size == 6 && rel(count.At(), 2, 6) == kSeats[kData_EngineFrame].rva && store.At() == 0x1898895 &&
+		          store.size == 12 && rel(store.At() + 6, 2, 6) == kSeats[kData_EngineMainThread].rva,
+			"S10: the ranges' inc (0x1888ACC) names the frame counter 0x58D5870 and the store (0x189889B) the main thread id 0x5E71700");
+		Check(direct(0x188155B, 0x1898870) && direct(0x1881564, 0x189D520) && image[0x189DEF0] == 0xE9 && rel(0x189DEF0, 1, 5) == 0x189D580 &&
+		          direct(0x189D7F6, pass),
+			"S10: 0x18814C0 calls 0x1898870 (0x188155B, stores the id) and then the main loop 0x189D520 (0x1881564, loops back at 0x189DEF0), which calls the pass (0x189D7F6)");
+		Check(direct(0x188BADE, 0x2912A90) && direct(0x1885D72, 0x188B800) && direct(0x2912BF0, runQueue),
+			"S10: why not a gate on the SFSE task: after the inc the pass reaches 0x28D7FD0 inside the renderer's submit (0x1885D72 -> 0x188B800, 0x188BADE -> 0x2912A90, 0x2912BF0)");
 	}
 
 	// Kinds must match what Main.cpp assumes about the order.
@@ -774,6 +827,20 @@ static void TestRetryList()
 	Check(list.TakeDropped() == 3 && first == 1003 && list.Size() == 0, "repair list: 2048 entries, when full the oldest goes");
 }
 
+static void TestFrameGate()
+{
+	using R = FrameGate::Result;
+	FrameGate g;
+	Check(g.Step(0, 0, 5) == R::NotMain && g.Step(0, 7, 5) == R::NotMain && g.Frames() == 0, "frame gate: main thread id 0: no run (fail closed)");
+	Check(g.Step(7, 8, 5) == R::NotMain && g.Frames() == 0, "frame gate: another thread: no run, the frame is not claimed");
+	Check(g.Step(7, 7, 5) == R::Run && g.Frames() == 1, "frame gate: the first main-thread call runs");
+	Check(g.Step(7, 7, 5) == R::SameFrame && g.SameFrames() == 1, "frame gate: the same frame again: no run");
+	Check(g.Step(7, 8, 6) == R::NotMain && g.Step(7, 7, 6) == R::Run && g.Frames() == 2, "frame gate: the next frame runs (another thread first did not claim it)");
+	FrameGate w;
+	Check(w.Step(7, 7, 0xFFFFFFFFu) == R::Run && w.Step(7, 7, 0) == R::Run && w.Step(7, 7, 0) == R::SameFrame, "frame gate: the counter wraps from 0xFFFFFFFF to 0");
+	Check(g.Calls() == 7 && g.NotMainCalls() == 4 && g.SameFrames() == 1 && g.Frames() == 2, "frame gate: counters");
+}
+
 static void TestIdTable()
 {
 	static IdTable<4> table;
@@ -934,6 +1001,7 @@ int main(int argc, char** argv)
 	TestLootSearch();
 	TestRetryList();
 	TestIdTable();
+	TestFrameGate();
 	TestQueue();
 	TestSettings();
 	std::printf("HostTest: %d failure(s)\n", g_failures);

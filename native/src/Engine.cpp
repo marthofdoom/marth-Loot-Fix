@@ -33,6 +33,8 @@ namespace swl::engine
 		g.equipManager = reinterpret_cast<void* const*>(fn(kData_EquipManager));
 		g.handleRegistry = reinterpret_cast<void* const*>(fn(kData_HandleRegistry));
 		g.dataHandler = reinterpret_cast<void* const*>(fn(kData_DataHandler));
+		g.mainThreadId = reinterpret_cast<const std::uint32_t*>(fn(kData_EngineMainThread));
+		g.frameCounter = reinterpret_cast<const std::uint32_t*>(fn(kData_EngineFrame));
 	}
 
 	InventoryLock::InventoryLock(void* actor) :

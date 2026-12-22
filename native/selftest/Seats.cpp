@@ -14,8 +14,6 @@ namespace swl::selftest
 		{ "reference handle registry pointer", Kind::CheckData, 883285, 0x5E60380, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "last-created list: count", Kind::CheckData, 896581, 0x5EB0D10, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "last-created list: handles", Kind::CheckData, 896583, 0x5EB0D18, 0x0, { 0 }, 0, 0, 0x0 },
-		{ "engine main thread id", Kind::CheckData, 883601, 0x5E71700, 0x0, { 0 }, 0, 0, 0x0 },
-		{ "engine frame counter", Kind::CheckData, 810311, 0x58D5870, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "deferred-command drain lock owner", Kind::CheckData, 923104, 0x5F43DC8, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "kill defers off the drain", Kind::CheckData, 810305, 0x58D585E, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "player handle", Kind::CheckData, 883592, 0x5E7171C, 0x0, { 0 }, 0, 0, 0x0 },
@@ -52,16 +50,9 @@ namespace swl::selftest
 		constexpr std::uint8_t kKillDefers[] = { 0x80, 0x3D, 0x18, 0x6C, 0x01, 0x04, 0x00, 0x0F, 0x84, 0xDB, 0x00, 0x00, 0x00, 0xFF, 0x15,
 			0xC6, 0x07, 0x18, 0x02, 0x39, 0x05, 0x70, 0x51, 0x68, 0x04, 0x0F, 0x84, 0xC9, 0x00, 0x00, 0x00 };
 
-		// 0x1898895-0x18988A1 (startup, called once from 0x188155B before the main loop 0x189D520 on the same thread):
-		// call [GetCurrentThreadId]; mov [0x5E71700], eax. The only writer of 0x5E71700.
-		constexpr std::uint8_t kMainThreadStore[] = { 0xFF, 0x15, 0x7D, 0x6B, 0x1A, 0x02, 0x89, 0x05, 0x5F, 0x8E, 0x5D, 0x04 };
-
 		// 0x1877790-0x18777A1: xor eax, eax; cmp [0x5E71710], rax; cmovne eax, [0x5E71700]; ret.
 		constexpr std::uint8_t kMainThreadGetter[] = { 0x33, 0xC0, 0x48, 0x39, 0x05, 0x77, 0x9F, 0x5F, 0x04, 0x0F, 0x45, 0x05, 0x60, 0x9F, 0x5F,
 			0x04, 0xC3 };
-
-		// 0x1888ACC-0x1888AD2 (0x1888410, called only from the main loop at 0x189D7F6): inc dword [0x58D5870].
-		constexpr std::uint8_t kFrameCount[] = { 0xFF, 0x05, 0x9E, 0xCD, 0x04, 0x04 };
 
 		// 0x18BD322-0x18BD333: lea rcx, [0x5F43DC8]; mov [rsp+0x40], rcx; call 0x22C8D10 (write lock: owner thread at +0,
 		// set at 0x22C8DC7; the drain clears it at 0x18BD3B7 when it lets go).
@@ -98,9 +89,7 @@ namespace swl::selftest
 		{ "reference lookup functor: handle at +0x24", 35650, 0x2B7070, 0x0, sizeof(kRefFunctor), kRefFunctor },
 		{ "LookupRefHandle: slot, entry and functor call", 139363, 0x28CCC40, 0x20, sizeof(kLookupRefHandle), kLookupRefHandle },
 		{ "kill acts at once only inside the deferred-command drain", 99976, 0x18BEAE0, 0x15F, sizeof(kKillDefers), kKillDefers },
-		{ "startup stores the engine main thread id", 99482, 0x1898870, 0x25, sizeof(kMainThreadStore), kMainThreadStore },
 		{ "engine main thread getter", 99154, 0x1877790, 0x0, sizeof(kMainThreadGetter), kMainThreadGetter },
-		{ "main loop counts frames", 99406, 0x1888410, 0x6BC, sizeof(kFrameCount), kFrameCount },
 		{ "deferred-command drain takes the lock the kill compares", 99962, 0x18BD310, 0x12, sizeof(kDrainLock), kDrainLock },
 		{ "quick-loot take: count and request", 86514, 0x147D0B0, 0x29D, sizeof(kQuickLootRequest), kQuickLootRequest },
 		{ "quick-loot take: vfunc +0x458 with the request", 86514, 0x147D0B0, 0x4D9, sizeof(kQuickLootRemove), kQuickLootRemove },

@@ -14,7 +14,7 @@ namespace swl::sellperk
 	// After data load, main thread. As Game.GetFormFromFile does (0x200A5A0). Logs one line.
 	void Resolve();
 
-	// Main thread, every frame: once the player has been in the world for about ten seconds, and every ten seconds
+	// Main thread, every engine frame (the frame seat S10): once the player has been in the world for about ten seconds, and every ten seconds
 	// after that, adds the perk to the player when it is missing. Never while there is no parent cell (menu, loading).
 	void OnFrame();
 }

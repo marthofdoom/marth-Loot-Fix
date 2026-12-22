@@ -15,6 +15,7 @@ namespace swl
 		kSeat_S9,          // Actor::RemoveItem, entry
 		kSeat_S7,          // DeathDropWornArmor: 10% roll call
 		kSeat_S6,          // container menu Take All: per-item call
+		kSeat_Frame,       // S10 main-loop pass: command-queue run call, where the jobs run (last: written last, undone first)
 		kHookCount,
 
 		// Called. First bytes verified, never written.
@@ -51,6 +52,8 @@ namespace swl
 		kData_KeywordBodyApparel,
 		kData_KeywordHeadApparel,
 		kData_KeywordShowWorn,
+		kData_EngineMainThread,  // u32: the engine's main thread id, stored once at startup (0x1898895)
+		kData_EngineFrame,       // u32: the main loop's frame counter, +1 per finished main-loop pass (0x1888ACC)
 		kSeatCount
 	};
 
@@ -59,6 +62,8 @@ namespace swl
 		kRange_DeadEarlyOut,  // mask function: dead actor with a cached mask returns the cache
 		kRange_WornClause,    // LootableCount: the worn-armour subtraction (holds S1's call)
 		kRange_ShownInUI,     // IsItemShownInUI: the worn-armour owner clause
+		kRange_MainThreadStore,  // startup: GetCurrentThreadId() stored to the engine main thread id
+		kRange_FrameCount,       // the main-loop pass increments the frame counter
 		kRangeCount
 	};
 

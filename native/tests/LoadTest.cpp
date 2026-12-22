@@ -25,7 +25,11 @@ namespace
 	constexpr std::uint32_t kLookupFile = 0x598430;
 	constexpr std::uint32_t kDataHandler = 0x5FD9B28;
 	constexpr std::uint32_t kKeywordSlots[] = { 0x5F00800, 0x5F00858, 0x5F008B0, 0x5F00908, 0x5F00960, 0x5EFCB78 };  // suit, helmet, pack, body, head, ShowWorn
-	constexpr std::uint32_t kSeatsPatched = 6;
+	constexpr std::uint32_t kSeatsPatched = 7;
+	constexpr std::uint32_t kFrameSeat = 0x1888504;     // S10: call 0x28D7FD0 in the main-loop pass
+	constexpr std::uint32_t kRunQueue = 0x28D7FD0;      // the command-queue run it calls
+	constexpr std::uint32_t kMainThreadId = 0x5E71700;  // u32
+	constexpr std::uint32_t kFrameCounter = 0x58D5870;  // u32
 	int                     g_failures = 0;
 
 	void Check(bool ok, const char* what)
@@ -37,8 +41,9 @@ namespace
 	// --- stand-in for SFSE ---
 	std::uint8_t*                         g_pool = nullptr;
 	SFSEMessagingInterface::EventCallback g_listener = nullptr;
-	SFSETaskInterface::ITaskDelegate*     g_frame = nullptr;
+	SFSETaskInterface::ITaskDelegate*     g_frame = nullptr;  // the dev build's counting task (the release has none)
 	int                                   g_pools = 0;
+	bool                                  g_taskAsked = false;
 
 	void* Pool(PluginHandle, std::size_t size) { ++g_pools; return size <= 0x1000 ? g_pool + 8 : nullptr; }  // odd alignment on purpose
 	bool  Listen(PluginHandle, const char*, SFSEMessagingInterface::EventCallback callback) { g_listener = callback; return true; }
@@ -54,7 +59,7 @@ namespace
 		switch (id) {
 		case kInterface_Trampoline: return &g_trampoline;
 		case kInterface_Messaging: return &g_messaging;
-		case kInterface_Task: return &g_task;
+		case kInterface_Task: g_taskAsked = true; return &g_task;
 		default: return nullptr;
 		}
 	}
@@ -277,7 +282,7 @@ namespace
 	}
 
 	// None of the pages that hold a seat, or the mask slot, written since the last ResetWriteWatch.
-	constexpr std::uint32_t kSeatPages[] = { 0x173245E, 0x1EAE022, 0x18E5650, 0x19480B0, 0x18DA76D, 0x1EAF3D2, kMaskSlot };
+	constexpr std::uint32_t kSeatPages[] = { 0x173245E, 0x1EAE022, 0x18E5650, 0x19480B0, 0x18DA76D, 0x1EAF3D2, kFrameSeat, kMaskSlot };
 	bool Untouched()
 	{
 		bool none = true;
@@ -285,6 +290,50 @@ namespace
 			none &= !PageWritten(rva);
 		}
 		return none;
+	}
+
+	// Stand-in for the command-queue run 0x28D7FD0 that S10 calls: records its argument, returns a known value.
+	void*        g_queueSeen = nullptr;
+	int          g_queueRuns = 0;
+	bool         g_queueResult = true;
+	std::uint8_t g_runQueueSaved[12];
+	bool         FakeRunQueue(void* queue)
+	{
+		g_queueSeen = queue;
+		++g_queueRuns;
+		return g_queueResult;
+	}
+	void StubRunQueue(std::uint8_t* image, bool on)
+	{
+		if (on) {
+			std::memcpy(g_runQueueSaved, image + kRunQueue, 12);
+			image[kRunQueue] = 0x48;
+			image[kRunQueue + 1] = 0xB8;
+			Put<const void*>(image, kRunQueue + 2, reinterpret_cast<void*>(&FakeRunQueue));
+			image[kRunQueue + 10] = 0xFF;
+			image[kRunQueue + 11] = 0xE0;
+		} else {
+			std::memcpy(image + kRunQueue, g_runQueueSaved, 12);
+		}
+		FlushInstructionCache(GetCurrentProcess(), image + kRunQueue, 12);
+	}
+
+	// Runs the patched call at 0x1888504 as the pass would: to where its rel32 now points, rcx = the queue.
+	bool CallFrameSeat(std::uint8_t* image, void* queue)
+	{
+		std::int32_t rel = 0;
+		std::memcpy(&rel, image + kFrameSeat + 1, 4);
+		const auto target = reinterpret_cast<bool (*)(void*)>(kBase + kFrameSeat + 5 + static_cast<std::int64_t>(rel));
+		return target(queue);
+	}
+
+	std::size_t Count(const std::string& text, const char* what)
+	{
+		std::size_t n = 0;
+		for (std::size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+			++n;
+		}
+		return n;
 	}
 
 	void DataLoaded()
@@ -352,7 +401,7 @@ int wmain(int argc, wchar_t** argv)
 	g_listener = nullptr;
 	image[0x18DA76D + 1] ^= 1;
 	ResetWriteWatch(image, pristine.size());
-	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  S7") && Logged("checks: 37 seats and 3 ranges, 1 refused") && Logged("is OFF"),
+	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  S7") && Logged("checks: 40 seats and 5 ranges, 1 refused") && Logged("is OFF"),
 		"one changed byte in one seat refuses everything at load");
 	image[0x18DA76D + 1] ^= 1;
 	image[0x18E5690] ^= 1;
@@ -385,6 +434,8 @@ int wmain(int argc, wchar_t** argv)
 		[&] { image[0x1732440] ^= 1; }, [&] { image[0x1732440] ^= 1; });
 	standDown("a seat changed after our load: stand down", "REFUSED  S9 Actor::RemoveItem", [&] { image[0x19480B0] = 0xE9; },
 		[&] { image[0x19480B0] = 0x48; });
+	standDown("another plugin rewrote the call at 0x1888504 after our load: stand down", "REFUSED  S10 main-loop pass: command-queue run call",
+		[&] { image[kFrameSeat + 1] ^= 1; }, [&] { image[kFrameSeat + 1] ^= 1; });
 	WriteText(ini, "[General]\nsRivalDlls=SomethingElse.dll,FakeEngineFixes.dll\n");
 	standDown("a rival DLL in sRivalDlls: stand down", "FakeEngineFixes.dll is loaded, a mod that does the same job", [] {}, [] {});
 	DeleteFileW(ini.c_str());
@@ -400,23 +451,65 @@ int wmain(int argc, wchar_t** argv)
 	g_sellLight = true;
 	g_listener = nullptr;
 	g_frame = nullptr;
+	g_taskAsked = false;
+	WriteText(ini, "[General]\nbLogChecks=1\n");  // for the frame seat's "first run" line
 	Check(load(&sfse) && g_listener, "the correct game is accepted at load");
 	Stub(image, true);
 	DataLoaded();
 	Stub(image, false);
-	Check(Logged("marth Loot Fix READY: all 6 seats installed, 3 engine ranges vanilla, clothes on, take all takes worn gear"), "installed at data load: READY line");
+	DeleteFileW(ini.c_str());
+	const bool dev = Logged("DEV BUILD");
+	Check(Logged("marth Loot Fix READY: all 7 seats installed, 5 engine ranges vanilla, clothes on, take all takes worn gear"), "installed at data load: READY line (7 seats, 5 ranges)");
+	Check(Logged("installed S10 main-loop pass: command-queue run call at 0x1888504"), "S10 installed at 0x1888504");
 	Check(g_perkAsked == 0xFE003800 && Logged("sell price: marthLootFix-SellPrice.esm is loaded, perk FE003800 will be given to the player"),
 		"sell-price perk found in a light plugin: FE + small index 003 + 800");
 	Check(Logged("clothes: sClothes_CrimsonFleet: 0016D50B is not a playable ARMO") && !Logged("sClothes_Default: 0001D1D7"), "clothes pools checked, the default kept");
 	std::size_t changed = 0;
 	const std::size_t runs = PatchedPlaces(image, pristine, &changed);
 	std::printf("     %zu bytes changed in %zu places\n", changed, runs);
-	Check(runs == kSeatsPatched && changed <= kSeatsPatched * 5, "exactly the 6 seats changed");
-	Check(PageWritten(0x1732350) && PageWritten(kMaskFunction) && PageWritten(0x19480B0), "write watch sees our patches");
+	Check(runs == kSeatsPatched && changed <= kSeatsPatched * 5 && image[kFrameSeat] == 0xE8, "exactly the 7 seats changed (S10 still a call)");
+	Check(PageWritten(0x1732350) && PageWritten(kMaskFunction) && PageWritten(0x19480B0) && PageWritten(kFrameSeat), "write watch sees our patches");
 	Check(!PageWritten(kMaskSlot) && *slot == taken, "the mask slot 0x4CB9BE8 was never written, not even temporarily");
-	Check(g_frame != nullptr, "frame task registered");
-	for (int i = 0; i < 3; ++i) {
-		g_frame->Run();
+	if (dev) {
+		Check(g_taskAsked && g_frame != nullptr, "dev build: the counting SFSE task is registered");
+		for (int i = 0; i < 3; ++i) {
+			g_frame->Run();  // counts only
+		}
+	} else {
+		Check(!g_taskAsked && g_frame == nullptr, "release: no SFSE task interface asked for, no SFSE task registered");
+	}
+
+	// The frame seat, driven through the patched call with a stand-in for 0x28D7FD0 (Docs/PLAN-THREADING.md 4.4).
+	{
+		auto* const   mainId = reinterpret_cast<std::uint32_t*>(image + kMainThreadId);
+		auto* const   frame = reinterpret_cast<std::uint32_t*>(image + kFrameCounter);
+		std::uint32_t queue[4]{};
+		StubRunQueue(image, true);
+		*mainId = 0;
+		*frame = 5;
+		g_queueRuns = 0;
+		g_queueResult = true;
+		bool ok = CallFrameSeat(image, queue) && g_queueRuns == 1 && g_queueSeen == queue;
+		Check(ok && Logged("!!!! frame seat: called on thread ") && Logged("the engine main thread is 0: the jobs do not run") && !Logged("frame seat: first run"),
+			"S10 with main thread id 0: the original ran once with the queue, its value returned, the !!!! line, no jobs");
+		*mainId = GetCurrentThreadId();
+		g_queueResult = false;
+		ok = !CallFrameSeat(image, queue + 1) && g_queueRuns == 2 && g_queueSeen == queue + 1;
+		char firstRun[160];
+		std::snprintf(firstRun, sizeof(firstRun), "frame seat: first run on thread %lu (engine main thread), engine frame 5", GetCurrentThreadId());
+		Check(ok && Logged(firstRun), "S10 on the main thread, frame 5: the original ran, its value (false) returned, the first-run line");
+		// Three more frames, the same frame once more in between: the jobs run on the fake world.
+		g_queueResult = true;
+		for (const std::uint32_t f : { 5u, 6u, 7u, 7u, 8u }) {
+			*frame = f;
+			ok &= CallFrameSeat(image, queue);
+		}
+		const std::string text = ReadLog();
+		Check(ok && g_queueRuns == 7 && Count(text, "frame seat: first run") == 1 && Count(text, "!!!! frame seat: called on thread") == 1,
+			"S10: frames 5, 6, 7, 7, 8: the original runs every call, each line only once");
+		*mainId = 0;
+		*frame = 0;
+		StubRunQueue(image, false);
 	}
 
 	// LootableCount on a weapon: sums the stack counts and touches nothing else.

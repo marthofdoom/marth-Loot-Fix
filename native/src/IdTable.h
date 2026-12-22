@@ -6,7 +6,7 @@ namespace swl
 {
 	// A small table of {actor form id, value} for the main thread, in static storage, for the raw death masks S5 notes
 	// (Clothes.cpp). The first value noted for an id is kept (later notes for the same id are ignored). An entry goes
-	// at the next Tick once it is older than kMaxAgeMs of real time AND older than kMaxAgeFrames frames (fix round 4):
+	// at the next Tick once it is older than kMaxAgeMs of real time AND older than kMaxAgeFrames engine frames (fix round 4):
 	// real time so it does not outlive a load that runs few frames, frames so a slow stretch (hitches, a long frame)
 	// does not drop a note its job has not had a frame to take. When the table is full the oldest entry makes room,
 	// and that is counted (TakeEvicted).

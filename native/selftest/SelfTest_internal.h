@@ -1,6 +1,7 @@
 #pragma once
-// Shared by the self-test's own files only (Docs/PLAN-SELFTEST.md). Main thread only, everything: Tick acts only on the
-// engine's main thread (plan 3.4); SFSE also calls the frame task on other threads, where Tick only counts the call.
+// Shared by the self-test's own files only (Docs/PLAN-SELFTEST.md). Main thread only, everything: Tick runs from the
+// plugin's frame seat S10 on the engine's main thread (Docs/PLAN-THREADING.md 4.5). Only OnTaskCall (Runner.cpp) runs
+// on other threads, and it only counts.
 #ifndef LOOTFIX_DEV_SELFTEST
 #error "SelfTest_internal.h belongs to the dev build only"
 #endif
@@ -32,8 +33,9 @@ namespace swl::selftest
 	// it; PickLastRef reads it). A console line that fails before PlaceAtMe runs leaves the old list in place.
 	std::vector<std::uint32_t> LastCreated();
 
-	// The engine's main thread: the id the startup code stores once (0x1898895) on the thread that then runs the main
-	// loop (0x189D520), 0x5E71700. Not 0x5F43DC8 (the drain lock's owner, 0 outside a drain). Plan 3.4.
+	// The engine's main thread: the id the startup code stores once (0x1898895) in 0x1898870, whose caller 0x18814C0
+	// then calls the main loop 0x189D520 on the same thread; 0x5E71700. Not 0x5F43DC8 (the drain lock's owner, 0
+	// outside a drain). Plan 3.4. The pointers are the plugin's own (Seats.h kData_EngineMainThread, kData_EngineFrame).
 	bool          OnMainThread();         // that id is set and GetCurrentThreadId() equals it
 	std::uint32_t EngineMainThread();
 	std::uint32_t EngineFrame();          // the main loop's frame counter (0x58D5870)

@@ -6,6 +6,7 @@
 #error "SelfTest.h belongs to the dev build only"
 #endif
 
+#include "FrameGate.h"
 #include "SeatCheck.h"
 
 #include <string>
@@ -26,12 +27,20 @@ namespace swl::selftest
 	// After the plugin's PostDataLoad work: arms the run when the mod is installed.
 	void OnDataLoaded(bool installed);
 
-	// The plugin's frame task, after its own jobs. SFSE calls it on the main thread and on other threads too (plan
-	// 3.4): it steps the run only on the engine's main thread, once per engine frame, and only counts the other calls.
-	void Tick();
+	// The plugin's frame seat S10, after its own jobs, when its gate said Run: the engine's main thread, once per
+	// engine frame (Docs/PLAN-THREADING.md 4.5). `gate` is the seat's gate, for FACT frameseat. Steps the run.
+	void Tick(const FrameGate& gate);
 
-	// log::Line, with the line's text after the time stamp. After load the mod logs only from its frame task (events,
-	// jobs), so this runs inside an SFSE task call: on any thread SFSE calls it on, never two at once (plan 3.4).
+	// The dev build's SFSE permanent task (Main.cpp, dev only). SFSE calls it after every run of a command queue, on
+	// any thread, under its task mutex. Counts only, with atomics: no log line, no engine call, no step.
+	void OnTaskCall();
+
+	// The frame seat, around its call of the original 0x28D7FD0 (main thread): lets OnTaskCall tell a task call made
+	// from inside S10's own call (gate.atseat) from one made elsewhere (gate.away).
+	void InSeatOriginal(bool inside);
+
+	// log::Line, with the line's text after the time stamp. After load the mod logs only from its frame seat S10
+	// (events, jobs, Tick), so this runs on the engine's main thread (Docs/PLAN-THREADING.md 8, "The log").
 	void OnLogLine(const char* text, int length);
 
 	// log::Line dropped a line (the log is past its size cap). Counts only.

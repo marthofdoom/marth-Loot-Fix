@@ -2,7 +2,8 @@
 #include <cstdint>
 
 // Log lines for bLogChecks=1 (Docs/PLAN-V1.md section 10) from threads other than the main thread. Hooks push a few
-// numbers into a fixed ring (no lock, no allocation); the per-frame task writes the lines. Nothing is pushed when
+// numbers into a fixed ring (no lock, no allocation); the frame seat S10 writes the lines (main thread, once per
+// engine frame). Nothing is pushed when
 // bLogChecks is 0.
 namespace swl::events
 {

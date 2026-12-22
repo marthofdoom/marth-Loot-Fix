@@ -16,6 +16,6 @@ namespace swl::mask
 	// What the body wears now (WornCount for the five worn-visibility keywords).
 	Worn ReadWorn(void* actor);
 
-	// Main thread.
+	// Main thread, once per engine frame (the frame seat S10).
 	void RunRepairJob();
 }
