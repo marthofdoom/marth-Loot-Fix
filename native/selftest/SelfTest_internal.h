@@ -64,6 +64,14 @@ namespace swl::selftest
 	// The folder the game saves to, as 0x183A740 builds it: the My Games folder + sLocalSavePath (UTF-8; MO2's
 	// profile-local saves make that "__MO_Saves\"). Empty when either is not there.
 	std::string SaveFolder();
+	// Fix round "run 9: the two loops" (StTable.h kPcm_Queued): the planet content manager's two counts and the planet
+	// state lock, plain loads (other threads change them: a snapshot). have* false when the object is not made.
+	struct PlanetLocks
+	{
+		bool          havePcm = false, havePlanet = false;
+		std::uint32_t queued = 0, waitingLoad = 0, lockOwner = 0, lockWord = 0;
+	};
+	PlanetLocks ReadPlanetLocks();
 
 	std::uint32_t LifeOf(const void* actor);
 	std::uint32_t CacheOf(void* actor);   // the cached mask, 0 without a process

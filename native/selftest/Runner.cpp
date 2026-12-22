@@ -67,6 +67,9 @@ namespace swl::selftest
 			std::uint32_t timescaleAt = 0;  // off by default since the scene list (owner's performance recording)
 			std::uint32_t timescaleFor = 240;
 			float         timescale = 40.0f;
+			// Fix round "run 9: the two loops", the A/B for run 10: 0 = the frame seat skips its load watch
+			// (WatchForLoad, 26b8b08), so the release behaves as 7f94b2e did across a load (nothing cleared). Dev only.
+			bool watchLoad = true;
 		};
 
 		enum class State : std::uint8_t
@@ -321,6 +324,8 @@ namespace swl::selftest
 					ini.timescale = f > 0.0f && f <= 10000.0f ? f : ini.timescale;
 				} else if (key == "bprobeprocessfree") {
 					ini.probe = value == "1";
+				} else if (key == "bwatchload") {
+					ini.watchLoad = value != "0";
 				} else {
 					Out("ini: unknown key %s, ignored", key.c_str());
 				}
@@ -933,11 +938,14 @@ namespace swl::selftest
 			tests += (tests.empty() ? "" : ",") + id;
 		}
 		Out("ini: bRun=%d iStartFrames=%u sHomeCell=%s sAwayCell=%s sTests=%s bProbeProcessFree=%d sSoakCell=%s sSoakMarker=%s iSoakSeconds=%u "
-		    "iSoakTimescaleAt=%u iSoakTimescaleFor=%u fSoakTimescale=%g sSoakScenes=%s",
+		    "iSoakTimescaleAt=%u iSoakTimescaleFor=%u fSoakTimescale=%g sSoakScenes=%s bWatchLoad=%d",
 			g_ini.run, g_ini.startFrames, g_ini.home.c_str(), g_ini.away.c_str(), tests.empty() ? "(all)" : tests.c_str(), g_ini.probe,
 			g_ini.soakCell.c_str(), g_ini.soakMarker.c_str(), g_ini.soakSeconds, g_ini.timescaleAt, g_ini.timescaleFor, static_cast<double>(g_ini.timescale),
-			g_ini.scenes.empty() ? "(empty: sSoakCell)" : g_ini.scenes.c_str());
+			g_ini.scenes.empty() ? "(empty: sSoakCell)" : g_ini.scenes.c_str(), g_ini.watchLoad ? 1 : 0);
 		ParseScenes(true);
+		if (!g_ini.watchLoad) {
+			Out("ini: bWatchLoad=0: the frame seat does not watch for save loads this session (A/B: as 7f94b2e, nothing cleared on a load)");
+		}
 		if (g_ini.probe) {
 			Out("ini: bProbeProcessFree=1 is ignored: the ST-D probe is not built yet");
 		}
@@ -946,6 +954,8 @@ namespace swl::selftest
 		}
 		return g_ini.run;
 	}
+
+	bool WatchLoadOn() { return g_ini.watchLoad; }
 
 	void OnDataLoaded(bool installed)
 	{
@@ -1286,6 +1296,125 @@ namespace swl::selftest
 		}
 	}
 
+	namespace
+	{
+		// Fix round "run 9: the two loops". Run 9's samples: BSJobs 3 in the planet content wait 0x18B1B40 (called from the
+		// planet update 0x17DF210 under its planet state write lock, StTable.h kPcm_Queued), BSJobs-Background 6 in a service
+		// poll loop (0x28D8060). The request that the wait waits for takes that lock to read first: a thread doing so on
+		// another thread sleeps, so it is not among the busiest. So, with every STALL line: the counts and the lock, and
+		// one look at every other thread, naming those with the RIP or a stack hit in one of these functions.
+		struct Spot
+		{
+			std::uint32_t lo, hi;  // RVA in Starfield.exe
+			const char*   what;
+		};
+		constexpr Spot kSpots[] = {
+			{ 0x18BBF00, 0x18BBF95, "PCM request (planet read lock 0x18BBF2A, then +0x348 - 1)" },
+			{ 0x18BC060, 0x18BC095, "PCM request command" },
+			{ 0x18B1B40, 0x18B1C56, "PCM wait" },
+			{ 0x18AEFD0, 0x18AF108, "PCM queue a request" },
+			{ 0x18AF110, 0x18AF842, "PCM make a request" },
+			{ 0x17DF210, 0x17DFDE5, "planet update (planet write lock 0x17DF282-0x17DF6CD)" },
+			{ 0x22CC350, 0x22CC3CE, "read lock" },
+			{ 0x22CC3D0, 0x22CC4A0, "write lock" },
+		};
+		constexpr std::size_t kSpotLines = 16;
+
+		const Spot* SpotOf(std::uint64_t address, std::uintptr_t exeBase)
+		{
+			if (address < exeBase) {
+				return nullptr;
+			}
+			const std::uint64_t rva = address - exeBase;
+			for (const Spot& s : kSpots) {
+				if (rva >= s.lo && rva < s.hi) {
+					return &s;
+				}
+			}
+			return nullptr;
+		}
+
+		void NameLockedThreads()
+		{
+			const PlanetLocks p = ReadPlanetLocks();
+			Out("STALL engine: planet content requests queued %u, waiting on a load %u (%s; the planet update's wait 0x18B1B40 needs both 0); "
+			    "planet state lock word %08X, writer thread %u (%s)",
+				p.queued, p.waitingLoad, p.havePcm ? "0x61E1D80 +0x348, +0x34C" : "no manager", p.lockWord, p.lockOwner,
+				p.havePlanet ? ((p.lockWord & 0xFFC00000u) ? "write held" : "no writer") : "no planet state");
+
+			const DWORD          self = GetCurrentThreadId();
+			const std::uintptr_t exeBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+			TextRange            ranges[kTextRanges];
+			std::size_t          nRanges = AddText(GetModuleHandleW(nullptr), "Starfield.exe", ranges, 0);
+			HMODULE              own = nullptr;
+			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			                   reinterpret_cast<LPCWSTR>(&NameLockedThreads), &own);
+			nRanges = AddText(own, "marthLootFix.dll", ranges, nRanges);
+			nRanges = AddText(GetModuleHandleW(L"sfse_1_16_244.dll"), "sfse", ranges, nRanges);
+			const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+			const HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+			const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+			const auto    query = ntdll ? reinterpret_cast<QueryThreadFn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryInformationThread"))) : nullptr;
+			auto threadName = kernelbase ? reinterpret_cast<ThreadNameFn>(reinterpret_cast<void*>(GetProcAddress(kernelbase, "GetThreadDescription"))) : nullptr;
+			if (!threadName && kernel32) {
+				threadName = reinterpret_cast<ThreadNameFn>(reinterpret_cast<void*>(GetProcAddress(kernel32, "GetThreadDescription")));
+			}
+
+			const std::size_t n = SampleCpu(g_cpuNow);  // thread ids only (g_cpuNow is scratch: NameBusyThreads copied it out)
+			std::size_t       looked = 0, named = 0;
+			for (std::size_t i = 0; i < n; ++i) {
+				if (g_cpuNow[i].tid == self) {
+					continue;
+				}
+				Busy b{};
+				b.tid = g_cpuNow[i].tid;
+				std::snprintf(b.name, sizeof(b.name), "?");
+				b.handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, b.tid);
+				if (!b.handle) {
+					continue;
+				}
+				ThreadBasicInformation info{};
+				if (query && query(b.handle, 0, &info, sizeof(info), nullptr) >= 0 && info.teb) {
+					const auto* tib = static_cast<const NT_TIB*>(info.teb);
+					b.stackHi = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+					b.stackLo = reinterpret_cast<std::uintptr_t>(tib->StackLimit);
+				}
+				TakeLook(b, ranges, nRanges, b.looks[0]);  // suspended only inside, nothing else meanwhile
+				++looked;
+				const Look& look = b.looks[0];
+				const Spot* first = look.ok ? SpotOf(look.rip, exeBase) : nullptr;
+				for (std::uint32_t h = 0; look.ok && !first && h < look.hits; ++h) {
+					first = SpotOf(look.stack[h], exeBase);
+				}
+				if (first && named < kSpotLines) {
+					++named;
+					PWSTR wide = nullptr;
+					if (threadName && SUCCEEDED(threadName(b.handle, &wide)) && wide) {
+						if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, b.name, static_cast<int>(sizeof(b.name)), nullptr, nullptr) == 0 || b.name[0] == 0) {
+							std::snprintf(b.name, sizeof(b.name), "?");
+						}
+						LocalFree(wide);
+					}
+					char rip[96];
+					char stack[kStackHits * 40 + 1] = "";
+					Where(look.rip, ranges, nRanges, rip, sizeof(rip));
+					std::size_t used = 0;
+					for (std::uint32_t h = 0; h < look.hits && used < sizeof(stack) - 1; ++h) {
+						char one[96];
+						Where(look.stack[h], ranges, nRanges, one, sizeof(one));
+						const int w = std::snprintf(stack + used, sizeof(stack) - used, "%s%s", h ? " " : "", one);
+						used += w > 0 ? static_cast<std::size_t>(w) : 0;
+					}
+					Out("STALL lock thread %lu name=\"%s\"%s in: %s; rip=%s rsp=%llX stack=%s", static_cast<unsigned long>(b.tid), b.name,
+						b.tid == p.lockOwner && p.lockOwner != 0 ? " (the planet lock's writer)" : "", first->what, rip,
+						static_cast<unsigned long long>(look.rsp), look.hits ? stack : "(none)");
+				}
+				CloseHandle(b.handle);
+			}
+			Out("STALL lock: looked at %zu threads, %zu in the planet / PCM / lock functions (at most %zu lines)", looked, named, kSpotLines);
+		}
+	}
+
 	void OnTaskCall()
 	{
 		g_task.calls.fetch_add(1, std::memory_order_relaxed);
@@ -1341,6 +1470,7 @@ namespace swl::selftest
 			static_cast<unsigned long long>(g_task.away.load(std::memory_order_relaxed) - g_tickTaskAway), requests,
 			static_cast<unsigned long long>(opStart));
 		NameBusyThreads();  // fix round "run 8: two job threads spin in the load"
+		NameLockedThreads();  // fix round "run 9: the two loops"
 	}
 
 	void InSeatOriginal(bool inside) { g_inSeat.store(inside, std::memory_order_relaxed); }

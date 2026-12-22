@@ -25,6 +25,10 @@ namespace swl::selftest
 	// SFSEPlugin_Load: reads Data\SFSE\Plugins\marthLootFix.selftest.ini. True when a run is asked for (bRun=1).
 	bool ReadIni(const std::wstring& gameFolder);
 
+	// Fix round "run 9: the two loops", the A/B for run 10: the ini's bWatchLoad (default 1). Main.cpp's frame seat skips
+	// its load watch when false. Main thread (S10).
+	bool WatchLoadOn();
+
 	// After the plugin's PostDataLoad work: arms the run when the mod is installed.
 	void OnDataLoaded(bool installed);
 

@@ -42,6 +42,8 @@ namespace swl::selftest
 			const float*          timeScaleGround = nullptr;  // fCalendarTimeScaleGround's value (0x5EA64E0)
 			const char*           myGames = nullptr;          // char[0x104] (0x5FD4260)
 			const char* const*    localSavePath = nullptr;    // sLocalSavePath's value (0x5904168)
+			void* const*          planetContent = nullptr;    // BGSPlanetContentManager* (0x61E1D80)
+			void* const*          planetState = nullptr;      // planet state (0x5FD9C30)
 		};
 		Calls g_calls;
 
@@ -123,6 +125,8 @@ namespace swl::selftest
 		g_calls.timeScaleGround = reinterpret_cast<const float*>(at(kSt_TimeScaleGround));
 		g_calls.myGames = reinterpret_cast<const char*>(at(kSt_MyGamesFolder));
 		g_calls.localSavePath = reinterpret_cast<const char* const*>(at(kSt_LocalSavePath));
+		g_calls.planetContent = reinterpret_cast<void* const*>(at(kSt_PlanetContentManager));
+		g_calls.planetState = reinterpret_cast<void* const*>(at(kSt_PlanetState));
 	}
 
 	void Console(const char* format, ...)
@@ -218,6 +222,25 @@ namespace swl::selftest
 			return {};
 		}
 		return std::string(g_calls.myGames, length) + std::string(*g_calls.localSavePath, strnlen(*g_calls.localSavePath, 0x104));
+	}
+
+	PlanetLocks ReadPlanetLocks()
+	{
+		PlanetLocks out{};
+		const auto u32 = [](const void* object, std::size_t offset) {
+			return *reinterpret_cast<const volatile std::uint32_t*>(static_cast<const std::uint8_t*>(object) + offset);
+		};
+		if (const void* pcm = g_calls.planetContent ? *g_calls.planetContent : nullptr) {
+			out.havePcm = true;
+			out.queued = u32(pcm, kPcm_Queued);
+			out.waitingLoad = u32(pcm, kPcm_WaitingLoad);
+		}
+		if (const void* planet = g_calls.planetState ? *g_calls.planetState : nullptr) {
+			out.havePlanet = true;
+			out.lockOwner = u32(planet, kPlanet_LockOwner);
+			out.lockWord = u32(planet, kPlanet_LockWord);
+		}
+		return out;
 	}
 
 	bool Disabled(const void* ref) { return (game::At<std::uint32_t>(ref, kForm_Flags) & kFormFlag_Disabled) != 0; }

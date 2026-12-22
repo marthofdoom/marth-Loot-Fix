@@ -302,6 +302,9 @@ namespace
 
 	void RunJobs()
 	{
+#ifdef LOOTFIX_DEV_SELFTEST
+		if (selftest::WatchLoadOn())  // fix round "run 9": the run 10 A/B (bWatchLoad=0 in the self-test ini)
+#endif
 		WatchForLoad();
 		if (g_clearAtSeat.exchange(false, std::memory_order_acq_rel)) {
 			char where[120];

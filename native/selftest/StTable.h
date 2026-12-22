@@ -32,6 +32,9 @@ namespace swl::selftest
 		kSt_TimeScaleGround,     // float: the value of the game setting fCalendarTimeScaleGround (setting at 0x5EA64D8 + 8)
 		kSt_MyGamesFolder,       // char[0x104]: the game's "My Games" folder, the start of its save folder (0x183A77C)
 		kSt_LocalSavePath,       // char*: the value of the INI setting sLocalSavePath:General (setting at 0x5904160 + 8)
+		// Fix round "run 9: the two loops" (read on STALL lines only).
+		kSt_PlanetContentManager,  // BGSPlanetContentManager* (0x61E1D80): +0x348 requests queued, +0x34C waiting on a load
+		kSt_PlanetState,           // void* (0x5FD9C30): its lock at +0x24 (owner thread id) / +0x28 (lock word)
 		kStCount
 	};
 
@@ -56,6 +59,12 @@ namespace swl::selftest
 		kStRange_CalendarTimeScale,   // the calendar writes TimeScale (GLOB 0x3A) +0x48 from fCalendarTimeScaleGround or Space
 		kStRange_SaveFolder,          // the save folder is the My Games folder + sLocalSavePath (0x183A740)
 		kStRange_LoadUsesSaveFolder,  // the console `load` builds its file name in that folder (0xC8A664)
+		// Fix round "run 9: the two loops": what the STALL engine line reads and why.
+		kStRange_PcmWait,             // 0x18B1B52: loop (pause / run a job) while PCM +0x34C or +0x348 is not 0
+		kStRange_PcmRequestReadLock,  // 0x18BBF15: a PCM request takes planet state +0x24 to read, runs, then +0x348 - 1
+		kStRange_PlanetUpdateLock,    // 0x17DF266: the planet update takes planet state +0x24 to write
+		kStRange_PlanetUpdateDrain,   // 0x17DF629: ... and, holding it, calls 0x788E70 (dl = 1)
+		kStRange_PlacementWaits,      // 0x76E380: ContentPlacement vfunc +0x20 = the PCM wait 0x18B1C60
 		kStRangeCount
 	};
 
@@ -80,6 +89,19 @@ namespace swl::selftest
 	inline constexpr std::uint8_t  kType_Global = 0x0A;
 	inline constexpr std::size_t   kGlobal_Value = 0x48;
 	inline constexpr std::uint32_t kGlobal_TimeScale = 0x3A;
+
+	// Fix round "run 9: the two loops" (READ in 1.16.244.0). BGSPlanetContentManager (RTTI, vtable 0x4CB53A0), the object at
+	// [0x61E1D80]: +0x348 counts requests queued and not yet run (+1 at 0x18AEFEA when 0x18AEFD0 queues the command
+	// 0x18BC060; -1 at 0x18BBF45 after it ran), +0x34C requests waiting on a load (+1 at 0x18AF56B in 0x18AF110, -1 at
+	// 0x18AF008 when 0x18AEFD0 queues one of them). 0x18B1B40 loops until both are 0, running jobs meanwhile
+	// (0x28D4540) or `pause`. The request (0x18BBF00) first takes the lock at [0x5FD9C30] + 0x24 for reading (0x22CC350:
+	// passes only when no writer holds it or this thread is the writer, +0x24 holds the writer's thread id). The planet
+	// update 0x17DF210 takes that lock for writing (0x17DF282) and, holding it, calls 0x788E70 (0x17DF632), whose
+	// listeners' vfunc +0x20 (BGSPlanet::ContentPlacement, vtable 0x4B3E290: 0x76E380) is that wait.
+	inline constexpr std::size_t kPcm_Queued = 0x348;          // u32
+	inline constexpr std::size_t kPcm_WaitingLoad = 0x34C;     // u32
+	inline constexpr std::size_t kPlanet_LockOwner = 0x24;     // u32 thread id of the writer, 0 when none
+	inline constexpr std::size_t kPlanet_LockWord = 0x28;      // u32: 0xFFC00000 bits = write held, low bits readers
 
 	// Quick-loot reason (0x147D38C).
 	inline constexpr std::uint32_t kReason_QuickLoot = 0x2A;
