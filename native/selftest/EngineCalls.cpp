@@ -37,6 +37,8 @@ namespace swl::selftest
 			const std::uint32_t*  drainOwner = nullptr;   // owner of the deferred-command drain lock (0x5F43DC8)
 			const std::uint8_t*   killDefers = nullptr;   // 0x58D585E
 			const std::uint32_t*  playerHandle = nullptr;
+			const volatile std::uint64_t* consoleQueued = nullptr;  // 0x591DC20: lines published by the executor
+			const volatile std::uint64_t* consoleDone = nullptr;    // 0x591DC40: lines the drain ran to the end
 		};
 		Calls g_calls;
 
@@ -113,6 +115,8 @@ namespace swl::selftest
 		g_calls.drainOwner = reinterpret_cast<const std::uint32_t*>(at(kSt_DrainOwner));
 		g_calls.killDefers = reinterpret_cast<const std::uint8_t*>(at(kSt_KillDefers));
 		g_calls.playerHandle = reinterpret_cast<const std::uint32_t*>(at(kSt_PlayerHandle));
+		g_calls.consoleQueued = reinterpret_cast<const volatile std::uint64_t*>(at(kSt_ConsoleQueued));
+		g_calls.consoleDone = reinterpret_cast<const volatile std::uint64_t*>(at(kSt_ConsoleDone));
 	}
 
 	void Console(const char* format, ...)
@@ -170,6 +174,23 @@ namespace swl::selftest
 	std::uint32_t DrainOwner() { return *g_calls.drainOwner; }
 	bool          KillDefersFlag() { return *g_calls.killDefers != 0; }
 	std::uint32_t PlayerHandleGlobal() { return *g_calls.playerHandle; }
+
+	std::uint64_t ConsolePending()
+	{
+		// As 0x185F780 and 0x1EA3130 test the queue: published minus run, both modulo 2^63.
+		constexpr std::uint64_t kMask = 0x7FFFFFFFFFFFFFFFull;
+		const std::uint64_t     done = *g_calls.consoleDone & kMask;
+		const std::uint64_t     queued = *g_calls.consoleQueued & kMask;
+		return (queued - done) & kMask;
+	}
+
+	std::uint32_t CellIdOf(const void* actor)
+	{
+		const void* const cell = actor ? game::Ptr(actor, game::kRefr_ParentCell) : nullptr;
+		return cell ? game::At<std::uint32_t>(cell, game::kForm_Id) : 0;
+	}
+
+	bool Disabled(const void* ref) { return (game::At<std::uint32_t>(ref, kForm_Flags) & kFormFlag_Disabled) != 0; }
 	void*         Player() { return g_refs.player ? *g_refs.player : nullptr; }
 
 	bool PlayerInWorld()

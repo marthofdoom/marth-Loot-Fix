@@ -17,6 +17,8 @@ namespace swl::selftest
 		{ "deferred-command drain lock owner", Kind::CheckData, 923104, 0x5F43DC8, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "kill defers off the drain", Kind::CheckData, 810305, 0x58D585E, 0x0, { 0 }, 0, 0, 0x0 },
 		{ "player handle", Kind::CheckData, 883592, 0x5E7171C, 0x0, { 0 }, 0, 0, 0x0 },
+		{ "console line queue: published", Kind::CheckData, 830413, 0x591DC20, 0x0, { 0 }, 0, 0, 0x0 },
+		{ "console line queue: run", Kind::CheckData, 830416, 0x591DC40, 0x0, { 0 }, 0, 0, 0x0 },
 	};
 
 	namespace
@@ -81,6 +83,24 @@ namespace swl::selftest
 		// 0xB612E8-0xB612FE: mov rax, [r12]; lea r8, [rsp+0x60]; lea rdx, [rbp-0x60]; mov rcx, r12; call [rax+0x458].
 		constexpr std::uint8_t kLootRemove[] = { 0x49, 0x8B, 0x04, 0x24, 0x4C, 0x8D, 0x44, 0x24, 0x60, 0x48, 0x8D, 0x55, 0xA0, 0x49, 0x8B, 0xCC,
 			0xFF, 0x90, 0x58, 0x04, 0x00, 0x00 };
+
+		// 0x1EA22D0-0x1EA22EC: mov rax, rsi; and eax, 0x1F; imul rcx, rax, 0x130; add rcx, [0x591DC30]; mov rdx, r14;
+		// call 0x1EA1870. The executor does not run a line: it splits it into statements and puts each in a slot of the
+		// console line queue (reserve 0x591DC18, publish 0x591DC20). Self-test run 2: placeatme had not run on return.
+		constexpr std::uint8_t kConsoleEnqueue[] = { 0x48, 0x8B, 0xC6, 0x83, 0xE0, 0x1F, 0x48, 0x69, 0xC8, 0x30, 0x01, 0x00, 0x00, 0x48, 0x03,
+			0x0D, 0x4C, 0xB9, 0xA7, 0x03, 0x49, 0x8B, 0xD6, 0xE8, 0x84, 0xF5, 0xFF, 0xFF };
+
+		// 0x1886317-0x188632C: call 0x1898330; test al, al; je; mov rcx, [0x61E26B0]; call 0x1EA3130. The drain runs
+		// every queued line (0x1EA3130, adds 1 to 0x591DC40 after each at 0x1EA347F). 0x1885CB0 is the pass's call at
+		// 0x1889115: after the frame seat (0x1888504) and the counter (0x1888ACC), before the deferred-command drain
+		// (0x1886508) of the same pass.
+		constexpr std::uint8_t kConsoleDrain[] = { 0xE8, 0x14, 0x20, 0x01, 0x00, 0x84, 0xC0, 0x74, 0x0C, 0x48, 0x8B, 0x0D, 0x89, 0xC3, 0x95, 0x04,
+			0xE8, 0x04, 0xCE, 0x61, 0x00 };
+
+		// 0xC28CB9-0xC28CCF: mov ecx, [r15+0x20]; mov eax, ecx; shr eax, 0xB; test al, 1; jne (done); shr ecx, 0xE;
+		// test cl, 1. The console Disable skips a reference whose flags hold 0x800: that bit is "disabled".
+		constexpr std::uint8_t kDisableTest[] = { 0x41, 0x8B, 0x4F, 0x20, 0x8B, 0xC1, 0xC1, 0xE8, 0x0B, 0xA8, 0x01, 0x0F, 0x85, 0x89, 0x01, 0x00,
+			0x00, 0xC1, 0xE9, 0x0E, 0xF6, 0xC1, 0x01 };
 	}
 
 	const Range kStRanges[kStRangeCount] = {
@@ -96,5 +116,8 @@ namespace swl::selftest
 		{ "NPC loot visitor: shown, lootable, quest item", 63549, 0xB613D0, 0xD1, sizeof(kLootVisitorTests), kLootVisitorTests },
 		{ "Actor vfunc +0x558 calls +0x560", 63114, 0xB21650, 0x6, sizeof(kVfunc558), kVfunc558 },
 		{ "NPC loot: vfunc +0x458 call", 63548, 0xB60E50, 0x498, sizeof(kLootRemove), kLootRemove },
+		{ "console line executor queues each statement", 113576, 0x1EA1E10, 0x4C0, sizeof(kConsoleEnqueue), kConsoleEnqueue },
+		{ "the pass runs the console line queue", 99398, 0x1885CB0, 0x667, sizeof(kConsoleDrain), kConsoleDrain },
+		{ "Disable skips a reference with form flag 0x800", 65973, 0xC28C50, 0x69, sizeof(kDisableTest), kDisableTest },
 	};
 }

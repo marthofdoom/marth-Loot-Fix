@@ -497,7 +497,19 @@ New line, at the run's start and end:
 
 Expected: `notmain=0`; `frames` equal to `calls` minus a few `same`
 around loads; `task.calls` about 3 to 5 times `frames`; `task.other`
-above 0; `gate.away` about equal to `frames` and `gate.atseat` near 0.
+above 0; `gate.atseat` about equal to `frames` and `gate.away` near 0.
+
+Corrected after self-test run 2 (`gate.atseat=600 gate.away=2` at
+`frames=602`): the code counts as defined above, the earlier
+expectation (away about frames) was inverted. SFSE's task hook is a
+detour on the **entry** of 0x28D7FD0 (1.1), and S10 calls 0x28D7FD0 as
+its original, so the task's first main-thread call of a pass runs
+inside S10's own call: 0x1888504 is the first main-thread call of
+0x28D7FD0 in the pass (the only reference in 0x1888410). `away` counts
+frames whose first main-thread task call came from elsewhere
+(**INFERRED**: the other main-thread sites 0x18892DD/0x18892F0 of
+0x18891E0, around loads). Run 2 also
+showed `task.main` growing by 1 a frame and `task.other` by about 8.
 
 ### 7.3 Acceptance checks
 

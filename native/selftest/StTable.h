@@ -27,6 +27,8 @@ namespace swl::selftest
 		kSt_DrainOwner,          // u32: owner thread of the deferred-command drain lock, 0 outside a drain
 		kSt_KillDefers,          // u8: 1 (static, never set by the engine): the kill queues unless inside the drain
 		kSt_PlayerHandle,        // u32: the player's reference handle
+		kSt_ConsoleQueued,       // u64: console line queue, lines published (0x591DC20; low 63 bits)
+		kSt_ConsoleDone,         // u64: console line queue, lines run to the end (0x591DC40; low 63 bits)
 		kStCount
 	};
 
@@ -44,6 +46,9 @@ namespace swl::selftest
 		kStRange_LootVisitorTests,    // NPC loot visitor: IsItemShownInUI, LootableCount, IsQuestItem
 		kStRange_Vfunc558,            // Actor vfunc +0x558 is a call of +0x560 with the same arguments
 		kStRange_LootRemove,          // NPC loot: vfunc +0x458 call
+		kStRange_ConsoleEnqueue,      // the console line executor queues each statement (slot of 0x130 bytes, 0x1EA1870)
+		kStRange_ConsoleDrain,        // the pass's 0x1885CB0 runs the console line queue (0x1EA3130 on *0x61E26B0)
+		kStRange_DisableTest,         // Disable: a reference with form flag 0x800 (+0x20) is already disabled
 		kStRangeCount
 	};
 
@@ -52,6 +57,10 @@ namespace swl::selftest
 
 	// TESObjectREFR: its own reference handle (READ 0x2B7074, 0xC2191A, 0x19364D0).
 	inline constexpr std::size_t kRefr_Handle = 0x24;
+
+	// TESForm flags (u32 at +0x20) and the disabled bit the console Disable tests (0xC28CB9 to 0xC28CC4).
+	inline constexpr std::size_t   kForm_Flags = 0x20;
+	inline constexpr std::uint32_t kFormFlag_Disabled = 0x800;
 
 	// Quick-loot reason (0x147D38C).
 	inline constexpr std::uint32_t kReason_QuickLoot = 0x2A;

@@ -46,15 +46,42 @@ namespace swl::selftest
 			return c.In() >= kReadyTimeout ? -1 : 0;
 		}
 
-		void SpawnPhase(Ctx& c, std::uint32_t base)
+		// Console lines are queued (Console): an effect is read at a later Tick. Frames a spawn's line is waited for
+		// before the test is INVALID; an actor it makes later is still registered by Sweep and removed by Cleanup.
+		constexpr std::uint64_t kSpawnWait = 300;
+		constexpr std::uint32_t kPhaseSpawnWait = 100;
+
+		// Phase 0 queues the placeatme, phase kPhaseSpawnWait waits for its ticket; then phase 1 with c.body set.
+		// True while the spawn owns the step.
+		bool SpawnStep(Ctx& c, std::uint32_t base)
 		{
-			std::string why;
-			if (!Spawn(base, c.body, why)) {
-				c.End(Result::Invalid, "spawn: " + why);
-				return;
+			if (c.phase == 0) {
+				c.ticket = SpawnIssue(base);
+				c.Step("spawn queued base=%08X ticket=%u", base, c.ticket);
+				c.To(kPhaseSpawnWait);
+				return true;
 			}
-			c.Step("spawn id=%08X base=%08X", c.body, base);
+			if (c.phase != kPhaseSpawnWait) {
+				return false;
+			}
+			std::string   why;
+			std::uint32_t id = 0;
+			const int     r = SpawnResult(c.ticket, id, why);
+			if (r == 0) {
+				if (c.In() >= kSpawnWait) {
+					c.End(Result::Invalid, "spawn: placeatme had not run after " + Num(kSpawnWait) + " frames (" + Num(ConsolePending()) +
+					                           " console lines queued); a late actor is still removed by the cleanup");
+				}
+				return true;
+			}
+			if (r < 0) {
+				c.End(Result::Invalid, "spawn: " + why);
+				return true;
+			}
+			c.body = id;
+			c.Step("spawn id=%08X base=%08X frames=%llu", c.body, base, static_cast<unsigned long long>(c.In()));
 			c.To(1);
+			return true;
 		}
 
 		void KillNow(Ctx& c)
@@ -71,8 +98,9 @@ namespace swl::selftest
 			c.wornPrev = c.wornBefore;
 			c.killQueued = KillQueues();
 			Kill(c.body);
-			// Queued (the usual case from the frame seat): the life state below is still the living one; the death
-			// begins at the next drain of the queue (4.3). SampleDeath notes the first frame it shows.
+			// Both lines are only queued (Console): the life state below is still the living one. The console drain
+			// later in this pass runs them; the kill, made there outside the deferred-command drain, queues once more
+			// and runs at 0x1886508 in the same pass (4.3). SampleDeath notes the first frame a dead state shows.
 			void* const actor = Fixture(c.body);
 			c.Step("kill frame=%llu queued=%d life=%u mask=%s", static_cast<unsigned long long>(c.frame), c.killQueued, actor ? LifeOf(actor) : 99u,
 				Hex2(c.mask).c_str());
@@ -159,8 +187,9 @@ namespace swl::selftest
 		void T01(Ctx& c)
 		{
 			if (c.phase == 0) {
-				SpawnPhase(c, kPirate);
 				g_bodies = {};
+			}
+			if (SpawnStep(c, kPirate)) {
 				g_bodies.a = c.body;
 				return;
 			}
@@ -395,8 +424,7 @@ namespace swl::selftest
 
 		void T04(Ctx& c)
 		{
-			if (c.phase == 0) {
-				SpawnPhase(c, kPirate);
+			if (SpawnStep(c, kPirate)) {
 				return;
 			}
 			void* const actor = BodyOr(c, c.phase < 2 ? Result::Invalid : Result::Fail, "the body no longer resolves");

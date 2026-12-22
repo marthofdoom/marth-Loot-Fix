@@ -107,6 +107,9 @@ Marks, as in `PLAN-V1.md`:
 | `sAwayCell` | `CityNewAtlantisLodgeInt` | cell used for the cell-leave test |
 | `sTests` | (all) | comma list of test ids, for a partial run |
 | `bProbeProcessFree` | 0 | 1: install the ST-D probe (4.12) |
+| `sSoakCell` | `NewAtlantisSpaceport` | soak after the run (13): cell for `coc`; empty = no soak |
+| `sSoakMarker` | `00004D83` | soak: reference the player is then moved to (`player.moveto`); empty = none |
+| `iSoakSeconds` | 1500 | soak: seconds in the scene, counted from arrival; 0 = no soak |
 
 - Start condition, checked each frame in `Tick`: the mod is installed;
   the player has a process and a parent cell (`+0x228`, `+0xB0`, the
@@ -139,6 +142,18 @@ Marks, as in `PLAN-V1.md`:
 | one save named `lootfix_selftest` | save and load test | overwritten by the next run |
 | two fields of one condition form (last resort only, 4.4) | hide a suit | the two old values written back |
 | spawned actors | fixtures | `prid`, `disable`, `markfordelete` each |
+| soak: `tgm`, `tdetect` (13) | the player cannot die, no fight starts | toggled once more at `RUN soak end` |
+
+- **The cleanup runs over frames (after run 2).** `Finish` writes the
+  rows and starts it; each frame `Sweep` runs first, every registered
+  fixture not yet sent gets `prid`, `disable`, `markfordelete`, and it
+  counts as removed when it no longer resolves or shows form flag 0x800.
+  `tgm`, `tcai`, `tdetect` are turned back only when no spawn ticket is
+  open and every fixture is removed; after 20 s otherwise they **stay
+  on** (`RUN end cleanup=left <n> actors (tgm, tcai and tdetect stay
+  on)`), so a late pirate cannot kill the player. Run 2: two late
+  pirates stayed, the player died to them after the run had turned tgm
+  off, and the game exited about 2 minutes later.
 
 - **INFERRED**: the three toggles are session state, not saved, and
   off at a new game. If the game dies mid-run they are gone with it.
@@ -172,6 +187,8 @@ first bytes. Nothing here is written to, except the ST-D probe.
 | deferred-command drain lock owner | 923104 | 0x5F43DC8 | `u32` (3.4; was misread as the main thread id) |
 | kill defers off the drain | 810305 | 0x58D585E | `u8` (3.4) |
 | player handle | 883592 | 0x5E7171C | `u32` |
+| console line queue: published | 830413 | 0x591DC20 | `u64`, low 63 bits (3.2) |
+| console line queue: run | 830416 | 0x591DC40 | `u64`, low 63 bits (3.2) |
 | sell multiplier value | 908999 | 0x5EF7070 | `float` |
 
 Already in the mod's table and reused: the engine main thread id
@@ -183,12 +200,47 @@ ReleaseItemHandle, the inventory lock, LookupFormByID, FindPerk,
 the player pointer, the keyword slots, the item-handle registry.
 
 Offset added: reference handle `u32` at `+0x24` (**READ** 0x2B7074,
-0xC2191A, 0x19364D0).
+0xC2191A, 0x19364D0). Form flags `u32` at `+0x20`, bit 0x800 disabled
+(**READ** the console Disable 0xC28C50 skips a reference with it,
+0xC28CB9 to 0xC28CC4; range "Disable skips a reference with form flag
+0x800").
+
+Ranges added after self-test run 2 (3.2): "console line executor queues
+each statement" (0x1EA1E10 + 0x4C0, 28 bytes), "the pass runs the
+console line queue" (0x1885CB0 + 0x667, 21 bytes), and the Disable test
+above. Dev table: 14 rows, 15 ranges.
 
 ### 3.2 The console line executor (the main driver)
 
-- **READ** 0x1EA1E10 formats its arguments into a string, then compiles
-  and runs it as a console line.
+- **READ (corrected after self-test run 2)** 0x1EA1E10 formats its
+  arguments into a string, splits it into statements (0x1EA8EF0) and,
+  under the lock 0x5F567A8, puts each statement in a slot of the console
+  line queue (32 slots of 0x130 bytes per block; reserve 0x591DC18,
+  publish 0x591DC20; 0x1EA22D0 to 0x1EA22EC calls 0x1EA1870 on the
+  slot). It does **not** run the line. Run 2 read the last-created list
+  right after `placeatme` and found it unchanged; T04 later found T01's
+  pirate in it.
+- **READ** the queue is run by 0x1EA3130 (on `*0x61E26B0`): it takes
+  every queued statement in turn, compiles and runs it with the
+  selected reference (0x5E88CA4, refreshed from the console object's
+  +0x58 at entry), and adds 1 to 0x591DC40 after each (0x1EA347F). Its
+  callers: 0x1886327 in 0x1885CB0, and 0x71AE74. 0x1885CB0 is the
+  pass's call at 0x1889115, so in one pass of 0x1888410: the frame seat
+  S10 (0x1888504) → `inc` of the frame counter (0x1888ACC) → 0x1885CB0:
+  the console queue (0x1886327) → the deferred-command drain 0x18BD1D0
+  (0x1886508). **So a line issued from S10 in frame N runs later in the
+  same pass, and its effect is there at the seat of frame N+1.** A
+  `kill` among those lines queues the kill once more (it runs outside
+  the deferred-command drain, 3.4) and the kill runs at 0x1886508, still
+  in that pass (the drain has a time budget, so possibly a pass later).
+- **The run is asynchronous.** Every console step queues its line and
+  reads the effect at a later frame, bounded and logged: `placeatme`
+  through a spawn ticket (4.1, 300 frames), the kill through the life
+  state (120 frames), `unequipall`, `equipitem` through the mask and
+  the worn flag (300 frames), the cleanup through the disabled flag and
+  an empty queue (20 s). `ConsolePending()` = published minus run
+  (0x591DC20 - 0x591DC40, modulo 2^63, the test 0x185F780 makes) says
+  when every line issued so far has run.
 - **READ** the vanilla Papyrus native `Debug.ExecuteConsole`
   (0x20034E0, id 117306, registered by name in 0x2004940) is nothing
   but a tail jump into it with `rcx = *0x61E26B0`, `rdx = the text`
@@ -327,7 +379,16 @@ the main thread id.
 
 ### 4.1 Spawn
 
-1. `player.placeatme <base> 1`.
+1. `player.placeatme <base> 1`, queued (3.2): the test takes a spawn
+   ticket and waits for it, at most 300 frames (INVALID after that).
+   `Sweep`, every frame of the run, the cleanup and the soak, before any
+   step: when the last-created list changed, the oldest open ticket is
+   resolved with it and every dynamic actor in it enters the registry;
+   when no console line is pending and the list did not change, every
+   open ticket resolves as "made nothing". A late actor (a timed-out
+   ticket) is still registered and removed by the cleanup. One spawn in
+   flight at a time. A list change with no open ticket is not ours and
+   is left alone.
 2. **READ** the engine keeps the handles of the references the last
    `placeatme` made: 0xC2B3B0 (id 65987) clears the list at entry
    (0xC2B431 to 0xC2B456) and appends each new one (0xC2C833);
@@ -728,8 +789,16 @@ own check lines between a test's `BEGIN` and `ROW`.
 [selftest] | T00 | preflight       | PASS    |                        |
 ...
 [selftest] TOTAL pass=<n> fail=<n> invalid=<n> skip=<n> frames=<n> seconds=<n>
-[selftest] RUN end cleanup=<ok|left <n> actors>
+[selftest] RUN end cleanup=<ok|left <n> actors (tgm, tcai and tdetect stay on)>
+[selftest] RUN soak start cell=<cell> marker=<id|none> seconds=<n> from.cell=<id> wall=<yyyy-mm-dd hh:mm:ss> (...)
+[selftest] SOAK begin seconds=<n> cell=<id> wall=<...>
+[selftest] SOAK minute=<n> seconds=<n> frames=<n> fps=<f> total.frames=<n> cell=<id> in.world=<0|1>
+[selftest] RUN soak end reason=<done|travel.timeout> seconds=<n> frames=<n> fps=<f> cell=<id> wall=<...>
 ```
+
+`frames` and `seconds` of TOTAL are the run's own (RUN start to the
+last row; before run 3 `frames` counted from the arming). `FACT run
+wall.ms= frames= fps=` gives the same span in milliseconds.
 
 `FACT` keys, one line each:
 
@@ -739,6 +808,7 @@ FACT kill.route queued=<0|1> defers=<0|1> drain.owner=<thread id> thread=<thread
 FACT frameseat calls=<n> frames=<n> same=<n> notmain=<n> task.calls=<n> task.main=<n> task.other=<n> task.threads=<ids|none> gate.atseat=<n> gate.away=<n> main.thread=<id>
 FACT loot.order cache=<hex> ... literal=07 0E 1C 18 18 held=<0|1>
 FACT dying n=<count> min=<n> max=<n> open=<n> unit=engine.frames
+FACT run wall.ms=<n> frames=<n> fps=<f>
 FACT unconscious life=<n>
 FACT bleedout life=<n>
 FACT resurrect suits.before=<n> suits.after=<n> clothes.before=<n> clothes.after=<n>
@@ -859,16 +929,39 @@ ST-E (part flags, 7.3 item 1) is a later plan of its own.
    iStartFrames=600
    ; empty = all built tests; a partial list must keep T01 before T02 before T03 (T00 always runs)
    sTests=
+   ; soak for performance runs, after the tests and the cleanup (empty cell or 0 seconds: none)
+   sSoakCell=NewAtlantisSpaceport
+   sSoakMarker=00004D83
+   iSoakSeconds=1500
    ```
 
    `sHomeCell`, `sAwayCell` and `bProbeProcessFree` are read and logged but not used yet (ST-C, ST-D).
    The shipped `marthLootFix.ini` is not touched; a run forces `bLogChecks` on for that session.
 3. **Start.** New game, `coc QASmoke`, then leave the game alone (no menus). The run starts by itself once the player
    has been in the world for `iStartFrames` frames, spawns and kills its own pirates next to the player, and cleans
-   up. ST-A takes one to two minutes; the watchdog ends any run after 10 minutes.
+   up. ST-A takes one to two minutes; the watchdog ends the tests after 10 minutes (the soak, 5, comes on top).
 4. **Read the result** in `Documents/My Games/Starfield/SFSE/Logs/marthLootFix.log`:
    `grep '\[selftest\]' marthLootFix.log`. The PASS/FAIL table follows `[selftest] ==== SUMMARY ====`, then
    `TOTAL pass=.. fail=.. invalid=.. skip=..` and `RUN end cleanup=ok`. On a FAIL read that test's
    `CHECK ... BAD got=.. want=..` lines first (between its `BEGIN` and `ROW`); the mod's own check lines in the same
    stretch show what the mod did. A dev DLL with no trigger file logs `ini: ... not found: no run` and does nothing else.
-5. **Afterwards** remove the trigger file and put the release DLL back. Do not keep a save made during a run.
+5. **Soak (optional, on by default).** After `RUN end cleanup=ok` the run turns on `tgm` (the player cannot die) and
+   `tdetect` (nobody detects anyone, so no fight starts; AI stays on, so the crowd keeps its load), then
+   `coc <sSoakCell>`. Once the player is in the world in another cell for 300 frames and 5 s, it runs
+   `player.moveto <sSoakMarker>` and waits the same way; then it starts counting `iSoakSeconds` and logs
+   `SOAK minute=` once a minute (frames and fps of that minute). At the end it turns `tgm` and `tdetect` back and logs
+   `RUN soak end reason=done` with the wall-clock time; start and arrival carry it too. It sends no other line, no input,
+   no camera turn and opens no menu: do not touch the game during it. A travel that does not arrive in 180 s ends it
+   (`reason=travel.timeout`). No soak when the cleanup left actors or the run's toggles are on. Watchdogs per phase:
+   10 minutes for the tests, 20 s for the cleanup, 180 s for the travel, `iSoakSeconds` for the soak.
+   - Default scene, **DATA** (Starfield.esm): `NewAtlantisSpaceport` is an exterior CELL (0x125B6) of the worldspace
+     `NewAtlantis` (0x1251B); `00004D83` is `NA_NAT_SpaceportMarkerRef`, an `XMarkerHeading` (base 0x34) in that
+     worldspace's persistent cell (0x1251C) at the spaceport, where the transit places the player. Busy: the spaceport
+     has the crowd regions `CrowdRegion_NASpaceportRef01` to `08`. Other choices of the same kind: MAST district
+     `FastTravelMarker_MAST` 0024C546 or `NA_NAT_MASTMarkerRef` 00055BBC; Akila City cells `CityAkilaSpaceport01` to
+     `08` (worldspace `akilacity` 0x27CFA2).
+   - **INFERRED**, to confirm in the first soak: `coc` reaches an exterior cell by its editor id (the handler 0x1A2AED0
+     resolves the cell's worldspace and planet; its errors are "space cell", "could not move player", "template
+     overlay", "missing associated planet"); without a marker the player stands where `coc` put them. The moveto
+     stays inside one worldspace.
+6. **Afterwards** remove the trigger file and put the release DLL back. Do not keep a save made during a run.

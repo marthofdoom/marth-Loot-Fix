@@ -214,10 +214,10 @@ if [ "$DEV" = 1 ]; then
 	fi
 	echo "== load test of the dev DLL (no trigger file: behaves as the release DLL)"
 	load_test "$OUT/msvc-dev" loadtest-dev
-	grep -q '\[selftest\] table: 12 functions and globals and 12 ranges verified' "$OUT/loadtest-dev.log" \
+	grep -q '\[selftest\] table: 14 functions and globals and 15 ranges verified' "$OUT/loadtest-dev.log" \
 		|| { echo "FAIL the dev DLL did not verify its self-test table at load"; grep selftest "$OUT/loadtest-dev.log" | head; exit 1; }
 	grep -q '\[selftest\] ini: .* not found: no run' "$OUT/loadtest-dev.log" || { echo "FAIL the dev DLL did not report its trigger file"; exit 1; }
-	grep -q '\[selftest\] table: checked again after data load, functions and 12 ranges unchanged' "$OUT/loadtest-dev.log" \
+	grep -q '\[selftest\] table: checked again after data load, functions and 15 ranges unchanged' "$OUT/loadtest-dev.log" \
 		|| { echo "FAIL the dev DLL did not check its self-test table again after data load"; exit 1; }
 	grep -q '!!!! DEV BUILD — never ship' "$OUT/loadtest-dev.log" || { echo "FAIL the dev DLL's log does not say DEV BUILD"; exit 1; }
 	echo "ok   dev DLL: self-test table verified against the loaded exe, no trigger file, no run"

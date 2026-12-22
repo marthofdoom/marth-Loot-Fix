@@ -3,6 +3,7 @@
 #include "Engine.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace swl::selftest
 {
@@ -19,52 +20,135 @@ namespace swl::selftest
 		};
 		std::vector<Taken> g_taken;
 
-		bool g_toggled = false;   // tgm, tcai and tdetect are toggled once (odd count = on)
-		bool g_selected = false;  // a prid ran
+		bool g_toggled = false;      // tgm, tcai and tdetect are toggled once (odd count = on)
+		bool g_selected = false;     // a prid ran
+		bool g_soakToggled = false;  // the soak's tgm and tdetect are on
+
+		// Spawn tickets (SpawnIssue, Sweep).
+		struct Ticket
+		{
+			std::uint32_t              base = 0;
+			bool                       resolved = false;
+			std::vector<std::uint32_t> list;  // the last-created list that resolved it; empty: placeatme made nothing
+		};
+		std::vector<Ticket>        g_tickets;
+		std::vector<std::uint32_t> g_seen;  // the last-created list as Sweep last saw it
+
+		// Cleanup (CleanupBegin, CleanupStep).
+		constexpr std::uint64_t kCleanupSeconds = 20;  // wall time for removals, late spawns and the console queue
+		struct Clean
+		{
+			bool                       active = false;
+			std::uint32_t              phase = 0;  // 0 remove, 1 toggles back, 2 last lines run
+			std::vector<std::uint32_t> issued;     // fixtures that got disable + markfordelete
+			std::uint32_t              ticks = 0;  // frames since the last line issued
+			std::uint32_t              left = 0;
+			std::chrono::steady_clock::time_point start;
+		};
+		Clean g_clean;
+
+		void Register(const std::vector<std::uint32_t>& list)
+		{
+			for (const std::uint32_t handle : list) {
+				std::uint32_t id = 0;
+				std::uint8_t  type = 0;
+				if (ResolveRef(handle, id, type) && type == game::kType_Actor && id >= 0xFF000000u && id != kPlayerId &&
+				    std::find(g_registry.begin(), g_registry.end(), id) == g_registry.end()) {
+					g_registry.push_back(id);
+					Out("fixture %08X registered (%zu in the registry)", id, g_registry.size());
+				}
+			}
+		}
+
+		bool Removed(std::uint32_t id)
+		{
+			void* const actor = Fixture(id);
+			return !actor || Disabled(actor);
+		}
 	}
 
-	bool Spawn(std::uint32_t base, std::uint32_t& id, std::string& why)
+	void SpawnWatchStart()
+	{
+		g_tickets.clear();
+		g_seen = LastCreated();
+	}
+
+	std::uint32_t SpawnIssue(std::uint32_t base)
+	{
+		g_tickets.push_back(Ticket{ base });
+		Console("player.placeatme %X 1", base);
+		return static_cast<std::uint32_t>(g_tickets.size() - 1);
+	}
+
+	std::uint32_t OpenSpawns()
+	{
+		return static_cast<std::uint32_t>(std::count_if(g_tickets.begin(), g_tickets.end(), [](const Ticket& t) { return !t.resolved; }));
+	}
+
+	void Sweep()
+	{
+		if (!OnMainThread()) {
+			return;
+		}
+		// Pending first, the list second: the drain runs on this thread later in the pass, so a list read after a
+		// pending count of 0 holds every line issued so far.
+		const bool                       idle = ConsolePending() == 0;
+		const std::vector<std::uint32_t> list = LastCreated();
+		if (list != g_seen) {
+			g_seen = list;
+			const auto open = std::find_if(g_tickets.begin(), g_tickets.end(), [](const Ticket& t) { return !t.resolved; });
+			if (open == g_tickets.end()) {
+				return;  // not ours (no placeatme of the run is open): left alone
+			}
+			open->resolved = true;
+			open->list = list;
+			Out("spawn ticket %zu base=%08X: the last-created list changed (%zu handles)", static_cast<std::size_t>(open - g_tickets.begin()), open->base,
+				list.size());
+			Register(list);
+			return;
+		}
+		if (!idle) {
+			return;
+		}
+		for (Ticket& t : g_tickets) {
+			if (!t.resolved) {
+				t.resolved = true;  // its line ran and the list did not change
+				Out("spawn ticket %zu base=%08X: its line ran, the last-created list did not change", static_cast<std::size_t>(&t - g_tickets.data()), t.base);
+			}
+		}
+	}
+
+	int SpawnResult(std::uint32_t ticket, std::uint32_t& id, std::string& why)
 	{
 		id = 0;
-		const std::vector<std::uint32_t> before = LastCreated();
-		Console("player.placeatme %X 1", base);
-		const std::vector<std::uint32_t> list = LastCreated();
-		if (list == before) {
-			why = "the last-created list did not change (" + Num(list.size()) + " handles): placeatme did not run";
-			return false;
+		if (ticket >= g_tickets.size()) {
+			why = "no such spawn";
+			return -1;
 		}
-		// The list is this line's own (PlaceAtMe cleared it): every dynamic actor in it is ours to remove.
+		const Ticket& t = g_tickets[ticket];
+		if (!t.resolved) {
+			return 0;
+		}
+		if (t.list.empty()) {
+			why = "placeatme ran and the last-created list did not change: it made nothing";
+			return -1;
+		}
+		if (t.list.size() != 1) {
+			why = "placeatme made " + Num(t.list.size()) + " references, not 1";
+			return -1;
+		}
 		std::uint32_t made = 0;
 		std::uint8_t  type = 0;
-		bool          single = false;
-		for (const std::uint32_t handle : list) {
-			std::uint32_t one = 0;
-			std::uint8_t  oneType = 0;
-			if (!ResolveRef(handle, one, oneType)) {
-				continue;
-			}
-			made = one;
-			type = oneType;
-			single = list.size() == 1;
-			if (oneType == game::kType_Actor && one >= 0xFF000000u && one != kPlayerId &&
-			    std::find(g_registry.begin(), g_registry.end(), one) == g_registry.end()) {
-				g_registry.push_back(one);
-			}
-		}
-		if (list.size() != 1) {
-			why = "placeatme made " + Num(list.size()) + " references, not 1";
-			return false;
-		}
-		if (!single) {
+		if (!ResolveRef(t.list[0], made, type)) {
 			why = "the new handle did not resolve";
-			return false;
+			return -1;
 		}
 		if (type != game::kType_Actor || made < 0xFF000000u) {
 			why = "the new reference " + Hex8(made) + " is not a dynamic actor (type " + Hex2(type) + ")";
-			return false;
+			return -1;
 		}
 		id = made;
-		return true;
+		return 1;
 	}
 
 	void* Fixture(std::uint32_t id)
@@ -112,16 +196,35 @@ namespace swl::selftest
 
 	std::uint32_t FixtureCount() { return static_cast<std::uint32_t>(g_registry.size()); }
 
-	std::uint32_t Cleanup()
+	bool TogglesOn() { return g_toggled; }
+
+	void SoakTogglesOn()
 	{
-		if (g_taken.empty() && g_registry.empty() && !g_toggled && !g_selected) {
-			return 0;  // the run changed nothing: no console line
+		if (g_soakToggled) {
+			return;
 		}
+		Console("tgm");
+		Console("tdetect");
+		g_soakToggled = true;
+	}
+
+	void SoakTogglesOff()
+	{
+		if (!g_soakToggled) {
+			return;
+		}
+		Console("tgm");
+		Console("tdetect");
+		g_soakToggled = false;
+	}
+
+	void CleanupBegin()
+	{
+		g_clean = Clean{};
+		g_clean.active = true;
+		g_clean.start = std::chrono::steady_clock::now();
 		if (!OnMainThread()) {
-			const auto left = static_cast<std::uint32_t>(g_registry.size());
-			Out("cleanup refused: not on the main thread; %u actors, %zu taken forms and the toggles (%d) are left as they are", left, g_taken.size(),
-				g_toggled);
-			return left;
+			return;  // CleanupStep refuses
 		}
 		for (const Taken& t : g_taken) {
 			if (t.count) {
@@ -129,22 +232,83 @@ namespace swl::selftest
 			}
 		}
 		g_taken.clear();
-		std::uint32_t left = 0;
-		for (const std::uint32_t id : g_registry) {
-			if (!Fixture(id)) {
-				++left;  // counted, not chased
-				continue;
+	}
+
+	bool CleanupStep(std::uint32_t& left)
+	{
+		left = 0;
+		if (!g_clean.active) {
+			return true;
+		}
+		if (!OnMainThread()) {
+			left = static_cast<std::uint32_t>(g_registry.size());
+			Out("cleanup refused: not on the main thread; %u actors and the toggles (%d) are left as they are", left, g_toggled);
+			g_clean.active = false;
+			return true;
+		}
+		Sweep();
+		++g_clean.ticks;
+		const auto seconds = static_cast<std::uint64_t>(
+			std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_clean.start).count());
+		const bool timedOut = seconds >= kCleanupSeconds;
+		if (g_clean.phase == 0) {
+			for (const std::uint32_t id : g_registry) {
+				if (std::find(g_clean.issued.begin(), g_clean.issued.end(), id) != g_clean.issued.end()) {
+					continue;
+				}
+				g_clean.issued.push_back(id);
+				if (Removed(id)) {
+					continue;  // gone already: nothing to send
+				}
+				Select(id);
+				Console("disable");
+				Console("markfordelete");
+				g_clean.ticks = 0;
 			}
-			Select(id);
-			Console("disable");
-			Console("markfordelete");
+			std::uint32_t notRemoved = 0;
+			for (const std::uint32_t id : g_registry) {
+				notRemoved += Removed(id) ? 0u : 1u;
+			}
+			const std::uint32_t open = OpenSpawns();
+			// Done when no placeatme is open, every line ran, every fixture shows removed, and a frame passed since
+			// the last line (its effect is read at a later Tick).
+			if (open == 0 && notRemoved == 0 && ConsolePending() == 0 && g_clean.ticks >= 1) {
+				Out("cleanup: %zu fixtures removed, no spawn open, after %llu s", g_registry.size(), static_cast<unsigned long long>(seconds));
+				g_clean.phase = 1;
+			} else if (timedOut) {
+				g_clean.left = notRemoved + open;
+				Out("cleanup: after %llu s %u fixtures not removed, %u spawns still open, %llu console lines queued: tgm, tcai and tdetect stay ON",
+					static_cast<unsigned long long>(kCleanupSeconds), notRemoved, open, static_cast<unsigned long long>(ConsolePending()));
+				g_clean.phase = 1;
+			} else {
+				return false;
+			}
 		}
-		g_registry.clear();
-		if (g_toggled) {
-			ToggleWorld();
+		if (g_clean.phase == 1) {
+			if (g_toggled && g_clean.left == 0) {
+				ToggleWorld();  // tgm off only now: every late spawn is removed
+			}
+			if (g_selected || g_toggled) {
+				Select(kPlayerId);
+			}
+			g_selected = false;
+			g_clean.ticks = 0;
+			g_clean.phase = 2;
+			return false;
 		}
-		Select(kPlayerId);
-		g_selected = false;
-		return left;
+		// Phase 2: the last lines run (removeitem, toggles, prid) before the run reports.
+		if (ConsolePending() != 0 && !timedOut) {
+			return false;
+		}
+		if (ConsolePending() != 0) {
+			Out("cleanup: %llu console lines still queued after %llu s", static_cast<unsigned long long>(ConsolePending()),
+				static_cast<unsigned long long>(kCleanupSeconds));
+		}
+		if (g_clean.left == 0) {
+			g_registry.clear();
+		}
+		left = g_clean.left;
+		g_clean.active = false;
+		return true;
 	}
 }

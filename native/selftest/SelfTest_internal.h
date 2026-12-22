@@ -23,7 +23,14 @@ namespace swl::selftest
 
 	// One console line, as Debug.ExecuteConsole runs it (0x20034FE): (console object, "%s", line). Logged first.
 	// Off the main thread the executor is never called (the line is logged as refused).
+	// QUEUED, not run (self-test run 2): the executor 0x1EA1E10 only puts each statement in the console line queue
+	// (0x1EA22D0 -> 0x1EA1870). The queue runs at 0x1886327 (0x1EA3130 on *0x61E26B0) inside 0x1885CB0, the pass's
+	// call at 0x1889115: after this seat (0x1888504) and the counter (0x1888ACC), in the same pass. So a line issued
+	// in frame N has its effect by the seat of frame N+1; a kill it makes is queued once more and runs at 0x1886508,
+	// later in that same pass. Every step reads a line's effect at a later Tick, after ConsolePending() is 0.
 	void Console(const char* format, ...);
+	// Console lines published and not yet run to the end (0x591DC20 minus 0x591DC40, modulo 2^63), any producer.
+	std::uint64_t ConsolePending();
 
 	// The reference a handle names, through LookupRefHandle with our own functor: the same two tests the engine's
 	// functor makes (0x2B7070: [object + 0x24] == handle, reference count not 0). Copies id and form type, keeps nothing.
@@ -47,6 +54,8 @@ namespace swl::selftest
 	std::uint32_t PlayerHandleGlobal();
 	void*         Player();               // the PlayerCharacter, or null
 	bool          PlayerInWorld();        // a process and a parent cell, as SellPerk.cpp tests it
+	std::uint32_t CellIdOf(const void* actor);  // form id of the parent cell, 0 without one
+	bool          Disabled(const void* ref);    // form flag 0x800 (+0x20), the bit the console Disable tests
 
 	std::uint32_t LifeOf(const void* actor);
 	std::uint32_t CacheOf(void* actor);   // the cached mask, 0 without a process
@@ -97,11 +106,18 @@ namespace swl::selftest
 
 	// ---------------------------------------------------------------- fixtures (Fixtures.cpp)
 
-	// player.placeatme <base> 1; the last-created list must differ from the one read before the line (else it is
-	// stale and nothing enters the registry). Every handle of the new list that names a dynamic actor (id >=
-	// 0xFF000000, not the player) enters the registry, so Cleanup removes it; true only when the list holds exactly
-	// one handle and it is such an actor. Else false and `why`.
-	bool Spawn(std::uint32_t base, std::uint32_t& id, std::string& why);
+	// Spawns are asynchronous (Console). SpawnIssue logs and queues `player.placeatme <base> 1` and returns a ticket.
+	// Sweep, called every frame of the run, of the cleanup and of the soak before anything else, resolves the oldest
+	// open ticket when the last-created list changes (PlaceAtMe clears it, 0xC2B431, then fills it) and registers every
+	// dynamic actor in the new list (id >= 0xFF000000, not the player), so Cleanup removes it even when the test that
+	// asked has moved on (run 2: two pirates arrived after their tests and stayed). With no console line pending and
+	// the list unchanged, every open ticket resolves as "placeatme made nothing". One spawn in flight at a time.
+	void          SpawnWatchStart();  // RUN start: the list as it is now is not ours
+	std::uint32_t SpawnIssue(std::uint32_t base);
+	void          Sweep();
+	std::uint32_t OpenSpawns();       // tickets not resolved yet
+	// 1: the ticket's list holds exactly one handle, a dynamic actor (`id`). 0: not resolved yet. -1: `why`.
+	int SpawnResult(std::uint32_t ticket, std::uint32_t& id, std::string& why);
 
 	// The actor of a registry id, looked up again: in the registry, form type 0x4B, not the player. Else null.
 	void* Fixture(std::uint32_t id);
@@ -115,10 +131,20 @@ namespace swl::selftest
 	// The run's world-wide toggles (tgm, tcai, tdetect): once at the start, once more in Finish.
 	void ToggleWorld();
 
-	// The one exit path's undo (2.2): taken items out of the player, every fixture disabled and marked for deletion,
-	// the toggles back, the selection on the player. No console line at all when the run changed nothing, and none
-	// off the main thread. Returns the ids that were not removed.
-	std::uint32_t Cleanup();
+	// The one exit path's undo (2.2), over several frames: CleanupStep once per frame from Finish on, until it returns
+	// true. Taken items out of the player; every registered fixture (late spawns included: Sweep runs first) gets
+	// `prid`, `disable`, `markfordelete`, and counts as removed once it no longer resolves or shows the disabled flag.
+	// The toggles (tgm first of all) are turned back only when no spawn is open and every fixture is removed: else they
+	// stay on, so a late pirate cannot kill the player (run 2). Then the selection goes back to the player. No console
+	// line at all when the run changed nothing, and none off the main thread. `left`: actors not removed.
+	void CleanupBegin();
+	bool CleanupStep(std::uint32_t& left);
+	bool TogglesOn();  // the run's tgm, tcai, tdetect are on
+
+	// The soak's own toggles (13): `tgm` (the player cannot die) and `tdetect` (nobody detects anyone: no fight
+	// starts). AI stays on, so the scene keeps its load. On after the cleanup turned the run's toggles back.
+	void SoakTogglesOn();
+	void SoakTogglesOff();
 
 	std::uint32_t FixtureCount();
 
@@ -188,6 +214,7 @@ namespace swl::selftest
 		std::uint32_t mask = 0;
 		std::uint32_t form = 0;
 		std::uint32_t step = 0;
+		std::uint32_t ticket = 0;
 		std::uint32_t life1 = 0;
 		std::uint64_t wornFrame = 0;
 		std::uint32_t wornLife = 0;
