@@ -23,7 +23,8 @@ namespace swl::selftest
 
 		constexpr char kPrefix[] = "[selftest] ";
 
-		// The strip tap (NoteStripRemoval). Main thread only. Bounded: a long soak with many deaths stops adding.
+		// The strip tap (NoteStripRemoval). Main thread only. Bounded: reserved at RUN start (StripTapReset), so a note
+		// never allocates; past the bound a note is counted as a lost line (a verdict that might rest on it is INVALID).
 		struct StripNote
 		{
 			std::uint32_t actor;
@@ -72,9 +73,17 @@ namespace swl::selftest
 
 	void NoteStripRemoval(std::uint32_t actorId, std::uint32_t formId, std::uint32_t outHandle)
 	{
-		if (g_strips.size() < kStripNotes) {
+		if (g_strips.size() < g_strips.capacity() && g_strips.size() < kStripNotes) {
 			g_strips.push_back({ actorId, formId, outHandle });
+		} else {
+			++g_lost;  // not reserved yet (no run) or full: a test that reads the tap now may miss a removal
 		}
+	}
+
+	void StripTapReset()
+	{
+		g_strips.clear();
+		g_strips.reserve(kStripNotes);
 	}
 
 	std::uint64_t StripTapMark() { return g_strips.size(); }

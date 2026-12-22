@@ -6,6 +6,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -486,8 +487,7 @@ namespace swl::selftest
 					c.form = clothes->form;
 					c.mask = s.cache;
 					c.mark = LineMark();
-					Select(c.body);
-					Console("unequipall");
+					On(c.body, "unequipall");
 					c.Step("unequipall mask=%s clothes=%08X", Hex2(c.mask).c_str(), c.form);
 					c.To(4);
 					return;
@@ -519,8 +519,7 @@ namespace swl::selftest
 					}
 					c.Step("unequipall life=%u", life);
 					c.mark = LineMark();
-					Select(c.body);
-					Console("equipitem %X", c.form);
+					On(c.body, "equipitem %X", c.form);
 					c.To(5);
 					return;
 				}
@@ -573,37 +572,78 @@ namespace swl::selftest
 		enum class Spare : std::uint8_t
 		{
 			None,
-			After,   // T07 "found": additem one more of the worn suit's form after the spawn (appended after the worn entry)
-			Before,  // T07 "earlier": then unequipitem and equipitem the suit, to get the worn entry behind the spare
+			Stack,    // T07 body 1: additem one more of the worn suit's form; it stacks into the worn entry (run 4)
+			Restack,  // T07 body 2: then unequipitem and equipitem the suit (run 4: the whole stack is worn again)
 		};
 		// What the strip does with a hidden piece, by the layout of its object's entries (LootSearch.h FindStripEntry):
-		// computed here from the snapshot, not by calling the mod's code.
+		// computed here from the snapshot at the kill, not by calling the mod's code.
 		enum class Expect : std::uint8_t
 		{
-			Found,        // removed
+			Found,        // removed: one copy, unworn after
+			Stacked,      // one copy of the worn stack deleted, the rest still worn (owner ruling 2026-12-21)
 			EarlierCopy,  // refused: an entry of the same object is before the worn one
-			WornStack,    // refused: the worn entry holds more than one
 		};
 		const char* ExpectName(Expect e)
 		{
 			switch (e) {
 			case Expect::Found: return "found";
+			case Expect::Stacked: return "stacked";
 			case Expect::EarlierCopy: return "earlier.copy";
-			case Expect::WornStack: return "worn.stack";
 			}
 			return "?";
 		}
 
 		struct HideSpec
 		{
-			const char* tag;      // check name prefix ("" or "found." / "earlier.")
-			bool        clothes;  // route "place" first: additem and equipitem the clothes (T05)
-			Want        want;
-			Spare       spare;
+			const char*   tag;      // check name prefix ("" or "stack." / "restack.")
+			bool          clothes;  // route "place" first: additem and equipitem the clothes (T05)
+			Want          want;
+			Spare         spare;
+			std::uint32_t exact;    // the staged mask the test needs exactly (T06: 18), 0 any
 		};
 
+		// The entries of one worn piece's object at the kill, in list order, as FindStripEntry reads them: the first worn
+		// entry of the pair {object, instance}, its stack total, any entry of the object before it.
+		struct Layout
+		{
+			Expect      expect = Expect::Found;
+			const void* wornInstance = nullptr;
+			const void* spareInstance = nullptr;  // the first other entry of the object after the worn one
+			std::uint32_t total = 0;
+			std::string text;
+		};
+
+		Layout LayoutOf(const Snapshot& s, const Item& piece)
+		{
+			Layout        l;
+			std::uint32_t n = 0, wornAt = 0;
+			bool          seenWorn = false, earlier = false;
+			for (const Item& it : s.items) {
+				if (it.object != piece.object) {
+					continue;
+				}
+				++n;
+				if (!seenWorn && it.instance == piece.instance && it.worn) {
+					seenWorn = true;
+					wornAt = n - 1;
+					l.total = it.total;
+					l.wornInstance = it.instance;
+					continue;
+				}
+				if (!seenWorn) {
+					earlier = true;
+				} else if (!l.spareInstance) {
+					l.spareInstance = it.instance;
+				}
+			}
+			l.expect = earlier ? Expect::EarlierCopy : l.total != 1 ? Expect::Stacked : Expect::Found;
+			l.text = "entries=" + Num(n) + " worn.at=" + (seenWorn ? Num(wornAt) : std::string("none")) + " worn.total=" + Num(l.total) +
+			         " earlier=" + (earlier ? "1" : "0") + " expect=" + ExpectName(l.expect);
+			return l;
+		}
+
 		// One staged body (plan 4.4) from the spawn to the checks after its death. Phases of Ctx: 0 and 100 spawn, 1
-		// ready, 2 spare layout, 3 clothes, 4 hide, 5 kill, 6 settle, 7 checks.
+		// ready, 2 spare, 3 clothes, 4 hide, 5 kill, 6 settle, 7 checks.
 		struct Hide
 		{
 			HideSpec      spec{};
@@ -619,10 +659,7 @@ namespace swl::selftest
 			// T07
 			std::uint32_t suitForm = 0;
 			std::uint32_t carried = 0;
-			Expect        expect = Expect::Found;
-			const void*   wornInstance = nullptr;
-			const void*   spareInstance = nullptr;
-			std::string   layout;
+			Layout        suit;        // the worn suit's layout at the kill (review F3)
 			// at the kill
 			Snapshot                   before;
 			std::vector<std::uint32_t> playerForms, playerCounts;
@@ -665,89 +702,90 @@ namespace swl::selftest
 
 		const char* PieceName(std::uint32_t bits) { return (bits & kMask_Suit) ? "suit" : (bits & kMask_Helmet) ? "helmet" : "pack"; }
 
-		// The entries of one object, in list order: which is worn, and what the strip will do with the worn one.
-		Expect LayoutOf(const Snapshot& s, const void* object, Hide& h)
+		// A worn suit, helmet or pack the strip treats as hidden under `mask` (Strip.cpp FindHidden).
+		bool HiddenPiece(const Item& it, std::uint32_t mask)
 		{
-			std::uint32_t n = 0, wornAt = 0, wornTotal = 0;
-			bool          seenWorn = false, earlier = false;
-			h.wornInstance = h.spareInstance = nullptr;
-			for (const Item& it : s.items) {
-				if (it.object != object) {
-					continue;
-				}
-				++n;
-				if (!seenWorn && it.worn) {
-					seenWorn = true;
-					wornAt = n - 1;
-					wornTotal = it.total;
-					h.wornInstance = it.instance;
-					continue;
-				}
-				if (!seenWorn) {
-					earlier = true;
-				}
-				if (!h.spareInstance) {
-					h.spareInstance = it.instance;
-				}
-			}
-			const Expect e = !seenWorn ? Expect::Found : wornTotal != 1 ? Expect::WornStack : earlier ? Expect::EarlierCopy : Expect::Found;
-			h.layout = "entries=" + Num(n) + " worn.at=" + (seenWorn ? Num(wornAt) : std::string("none")) + " worn.total=" + Num(wornTotal) +
-			           " earlier=" + (earlier ? "1" : "0") + " expect=" + ExpectName(e);
-			return e;
+			return it.type == kType_Armor && it.worn && (it.bits & (kMask_Suit | kMask_Helmet | kMask_Pack)) && PieceHidden(it.bits, mask);
 		}
 
 		// The strip's verdict on one body (T05 to T08): every worn suit, helmet or pack none of whose bits is set in the
-		// mask it died with gets one `strip <id> item=` line; a removed one is gone by exactly one, no longer worn, its
-		// removal call wrote no world reference (out handle 0), and nothing of it reached the player; a refused one is
-		// all still there. No other piece gets a line.
+		// mask it died with gets one `strip <id> item=` line. What is expected of each comes from its own layout at the
+		// kill (review F3): found: gone by exactly one, no longer worn; stacked: one copy gone, the rest still worn;
+		// both: the removal call wrote no world reference (out handle 0). Earlier copy: refused, all still there. Nothing
+		// of any piece reached the player, and no other form lost anything (review F2).
 		void CheckStrip(Ctx& c, const Hide& h, const Snapshot& after)
 		{
 			const std::string              p = h.spec.tag;
 			const std::string              id = Id8(c.body);
 			const std::vector<std::string> lines = LinesSince(c.mark, "strip " + id + " item=");
 			std::uint32_t                  want = 0;
+			std::vector<std::uint32_t>     hiddenForms;
 			for (const Item& it : h.before.items) {
-				if (it.type != kType_Armor || !it.worn || !PieceHidden(it.bits, h.staged)) {
+				if (!HiddenPiece(it, h.staged)) {
 					continue;
 				}
 				++want;
-				const Expect      e = h.spec.spare != Spare::None && it.form == h.suitForm ? h.expect : Expect::Found;
+				hiddenForms.push_back(it.form);
+				const Layout      l = LayoutOf(h.before, it);
 				const std::string n = p + PieceName(it.bits) + ".";
 				const std::string start = "strip " + id + " item=" + Hex8(it.form) + " bit=";
 				std::string       line;
-				for (const std::string& l : lines) {
-					if (l.compare(0, start.size(), start) == 0) {
-						line = l;
+				for (const std::string& x : lines) {
+					if (x.compare(0, start.size(), start) == 0) {
+						line = x;
 						break;
 					}
 				}
+				c.Step("layout %s%s %s", n.c_str(), Hex8(it.form).c_str(), l.text.c_str());
 				const std::uint32_t was = CarriedOf(h.before, it.form), now = CarriedOf(after, it.form);
 				std::uint32_t       out = kNoHandle;
 				const bool          called = StripTapOf(h.tap, c.body, it.form, out);
-				if (e == Expect::Found) {
-					c.Check((n + "line").c_str(), !line.empty() && line.find("FAILED") == std::string::npos, line.empty() ? "none" : line, start + "<n>");
+				const bool          worn = WornForm(after, it.form);
+				const bool          failed = line.find("FAILED") != std::string::npos;
+				switch (l.expect) {
+				case Expect::Found:
+					c.Check((n + "line").c_str(), !line.empty() && !failed && line.find(" one of ") == std::string::npos, line.empty() ? "none" : line,
+						start + "<n>");
 					c.Check((n + "removed.one").c_str(), now + 1 == was, Num(now), Num(was - 1));
-					c.Check((n + "not.worn").c_str(), !WornForm(after, it.form), WornForm(after, it.form) ? "worn" : "not worn", "not worn");
+					c.Check((n + "not.worn").c_str(), !worn, worn ? "worn" : "not worn", "not worn");
 					c.Check((n + "no.world.ref").c_str(), called && out == 0, called ? Hex8(out) : "no removal call", "out handle 00000000");
-				} else {
-					const char* text = e == Expect::EarlierCopy ? "FAILED: an entry of the same object is before the worn one" : "FAILED: worn entry holds";
-					c.Check((n + "refused.line").c_str(), line.find(text) != std::string::npos, line.empty() ? "none" : line, text);
-					// Nothing deleted: the same total and every entry of the object still there (instances compared).
-					std::uint32_t missing = 0;
-					for (const Item& w : h.before.items) {
-						if (w.object != it.object) {
-							continue;
-						}
-						bool there = false;
+					break;
+				case Expect::Stacked:
+					{
+						const std::string text = " one of " + Num(l.total) + " copies (stacked spare kept)";
+						c.Check((n + "line").c_str(), !failed && line.find(text) != std::string::npos, line.empty() ? "none" : line, start + "<n>" + text);
+						c.Check((n + "removed.one").c_str(), now + 1 == was, Num(now), Num(was - 1));
+						// The rest of the stack: the same entry (instance), still worn.
+						bool rest = false;
 						for (const Item& a : after.items) {
-							there |= a.object == w.object && a.instance == w.instance;
+							rest |= a.object == it.object && a.instance == l.wornInstance && a.worn != 0;
 						}
-						missing += there ? 0u : 1u;
+						c.Check((n + "rest.still.worn").c_str(), rest, rest ? "worn" : "not worn", "the stack's entry, worn");
+						c.Check((n + "no.world.ref").c_str(), called && out == 0, called ? Hex8(out) : "no removal call", "out handle 00000000");
+						break;
 					}
-					c.Check((n + "nothing.deleted").c_str(), now == was && missing == 0, Num(now) + " carried, " + Num(missing) + " entries gone",
-						Num(was) + " carried, 0 entries gone");
-					c.Check((n + "still.worn").c_str(), WornForm(after, it.form), WornForm(after, it.form) ? "worn" : "not worn", "worn");
-					c.Check((n + "no.removal.call").c_str(), !called, called ? "called, out " + Hex8(out) : "none", "none");
+				case Expect::EarlierCopy:
+					{
+						const char* text = "FAILED: an entry of the same object is before the worn one";
+						c.Check((n + "refused.line").c_str(), line.find(text) != std::string::npos, line.empty() ? "none" : line, text);
+						// Nothing deleted: the same total and every entry of the object still there (instances compared).
+						std::uint32_t missing = 0;
+						for (const Item& w : h.before.items) {
+							if (w.object != it.object) {
+								continue;
+							}
+							bool there = false;
+							for (const Item& a : after.items) {
+								there |= a.object == w.object && a.instance == w.instance;
+							}
+							missing += there ? 0u : 1u;
+						}
+						c.Check((n + "nothing.deleted").c_str(), now == was && missing == 0, Num(now) + " carried, " + Num(missing) + " entries gone",
+							Num(was) + " carried, 0 entries gone");
+						c.Check((n + "still.worn").c_str(), worn, worn ? "worn" : "not worn", "worn");
+						c.Check((n + "no.removal.call").c_str(), !called, called ? "called, out " + Hex8(out) : "none", "none");
+						break;
+					}
 				}
 				std::uint32_t playerWas = 0;
 				for (std::size_t i = 0; i < h.playerForms.size(); ++i) {
@@ -757,6 +795,22 @@ namespace swl::selftest
 				c.Check((n + "player.unchanged").c_str(), player == playerWas, Num(player), Num(playerWas));
 			}
 			c.Check((p + "strip.lines").c_str(), lines.size() == want, Num(lines.size()) + (lines.empty() ? "" : " (" + lines.back() + ")"), Num(want));
+			// Review F2: no other form lost anything (the clothes job may add, never remove).
+			std::uint32_t      fell = 0;
+			std::string        which;
+			std::vector<std::uint32_t> seen;
+			for (const Item& it : h.before.items) {
+				if (std::find(hiddenForms.begin(), hiddenForms.end(), it.form) != hiddenForms.end() ||
+				    std::find(seen.begin(), seen.end(), it.form) != seen.end()) {
+					continue;
+				}
+				seen.push_back(it.form);
+				if (CarriedOf(after, it.form) < CarriedOf(h.before, it.form)) {
+					++fell;
+					which += " " + Hex8(it.form) + " " + Num(CarriedOf(h.before, it.form)) + "->" + Num(CarriedOf(after, it.form));
+				}
+			}
+			c.Check((p + "nothing.else.removed").c_str(), fell == 0, Num(fell) + which, "0");
 		}
 
 		// The death's own checks after the settle, before any take (T05 to T08).
@@ -783,7 +837,7 @@ namespace swl::selftest
 				c.Check((p + "cache.15").c_str(), after.cache == 0x15, Hex2(after.cache), "15");
 				return;
 			}
-			const bool suitStays = h.spec.spare != Spare::None && h.expect != Expect::Found;
+			const bool suitStays = h.spec.spare != Spare::None && h.suit.expect != Expect::Found;
 			if (h.spec.clothes) {
 				// T05: the clothes the body wore stay, nothing is added.
 				const bool added = SawLine(c.mark, "clothes " + id + " added=", nullptr, &line);
@@ -798,12 +852,13 @@ namespace swl::selftest
 					SawLine(c.mark, "clothes " + id + " ", nullptr, &line);
 				}
 				c.Check((p + "clothes.none").c_str(), none, line.empty() ? "none" : line, "clothes " + id + " none: no suit worn");
-				if (h.spec.spare == Spare::None) {
-					c.Check((p + "cache.18").c_str(), after.cache == 0x18, Hex2(after.cache), "18");
+				if (h.spec.exact) {
+					// Review F8: the cache the body died with, which staging required to be exactly this.
+					c.Check((p + "cache." + Hex2(h.spec.exact)).c_str(), after.cache == h.staged, Hex2(after.cache), Hex2(h.staged));
 				}
 			}
-			if (h.spec.spare != Spare::None && h.expect == Expect::Found) {
-				// T07 found: the spare is what is left of the suit's form, unworn.
+			if (h.spec.spare != Spare::None && h.suit.expect == Expect::Found) {
+				// T07, a separate spare after the worn suit: the spare is what is left of the suit's form, unworn.
 				std::uint32_t entries = 0, worn = 0;
 				const void*   instance = nullptr;
 				for (const Item& it : after.items) {
@@ -813,9 +868,9 @@ namespace swl::selftest
 						instance = it.instance;
 					}
 				}
-				c.Check((p + "spare.left").c_str(), CarriedOf(after, h.suitForm) == 1 && entries == 1 && worn == 0 && instance == h.spareInstance,
+				c.Check((p + "spare.left").c_str(), CarriedOf(after, h.suitForm) == 1 && entries == 1 && worn == 0 && instance == h.suit.spareInstance,
 					Num(CarriedOf(after, h.suitForm)) + " carried, " + Num(entries) + " entries, " + Num(worn) + " worn, " +
-						(instance == h.spareInstance ? "the spare's instance" : "another instance"),
+						(instance == h.suit.spareInstance ? "the spare's instance" : "another instance"),
 					"1 carried, 1 entries, 0 worn, the spare's instance");
 			}
 		}
@@ -839,8 +894,7 @@ namespace swl::selftest
 			switch (a.act) {
 			case Act::AvSuit:
 			case Act::AvHelmet:
-				Select(c.body);
-				Console("setav %s 1", a.act == Act::AvSuit ? kHideSuitAv : kHideHelmetAv);
+				On(c.body, "setav %s 1", a.act == Act::AvSuit ? kHideSuitAv : kHideHelmetAv);
 				h.avSet |= a.act == Act::AvSuit ? 1u : 2u;
 				h.route = "av";
 				c.Step("setav %s 1 mask=%s", a.act == Act::AvSuit ? kHideSuitAv : kHideHelmetAv, Hex2(cache).c_str());
@@ -865,8 +919,7 @@ namespace swl::selftest
 			const bool worn = WornForm(Snap(actor, false), h.nudgeForm);
 			switch (h.nudge) {
 			case 0:
-				Select(c.body);
-				Console("unequipitem %X", h.nudgeForm);
+				On(c.body, "unequipitem %X", h.nudgeForm);
 				c.Step("nudge unequipitem %08X mask=%s", h.nudgeForm, Hex2(cache).c_str());
 				h.nudge = 1;
 				h.nudged = true;
@@ -876,8 +929,7 @@ namespace swl::selftest
 				if (worn && c.In() < kStageWait) {
 					return 0;
 				}
-				Select(c.body);
-				Console("equipitem %X", h.nudgeForm);
+				On(c.body, "equipitem %X", h.nudgeForm);
 				c.Step("nudge equipitem %08X unequipped=%d frames=%llu", h.nudgeForm, !worn, static_cast<unsigned long long>(c.In()));
 				h.nudge = 2;
 				c.To(4);
@@ -961,8 +1013,7 @@ namespace swl::selftest
 							const Item* suit = WornWith(s, kMask_Suit);
 							h.suitForm = suit->form;
 							h.carried = CarriedOf(s, h.suitForm);
-							Select(c.body);
-							Console("additem %X 1", h.suitForm);
+							On(c.body, "additem %X 1", h.suitForm);
 							c.Step("spare additem %08X carried=%u", h.suitForm, h.carried);
 							h.sub = 1;
 							c.To(2);
@@ -976,12 +1027,11 @@ namespace swl::selftest
 							}
 							return Run::Running;
 						}
-						if (h.spec.spare == Spare::After) {
+						if (h.spec.spare == Spare::Stack) {
 							h.sub = 9;
 							break;
 						}
-						Select(c.body);
-						Console("unequipitem %X", h.suitForm);
+						On(c.body, "unequipitem %X", h.suitForm);
 						c.Step("spare unequipitem %08X", h.suitForm);
 						h.sub = 2;
 						c.To(2);
@@ -994,8 +1044,7 @@ namespace swl::selftest
 							h.why = "unequipitem of the suit did not take";
 							return Run::Invalid;
 						}
-						Select(c.body);
-						Console("equipitem %X", h.suitForm);
+						On(c.body, "equipitem %X", h.suitForm);
 						c.Step("spare equipitem %08X", h.suitForm);
 						h.sub = 3;
 						c.To(2);
@@ -1014,8 +1063,8 @@ namespace swl::selftest
 						break;
 					}
 					const Item* suit = WornWith(s, kMask_Suit);
-					h.expect = LayoutOf(s, suit ? suit->object : nullptr, h);
-					c.Step("spare layout suit=%08X %s", h.suitForm, h.layout.c_str());
+					// Reported only: the expectation comes from the layout at the kill (phase 5).
+					c.Step("spare layout suit=%08X %s", h.suitForm, suit ? LayoutOf(s, *suit).text.c_str() : "no worn suit");
 					h.sub = 0;
 					c.To(4);
 					return Run::Running;
@@ -1027,8 +1076,7 @@ namespace swl::selftest
 					switch (h.sub) {
 					case 0:
 						h.carried = CarriedOf(s, kClothes);
-						Select(c.body);
-						Console("additem %X 1", kClothes);
+						On(c.body, "additem %X 1", kClothes);
 						c.Step("clothes additem %08X", kClothes);
 						h.sub = 1;
 						c.To(3);
@@ -1041,8 +1089,7 @@ namespace swl::selftest
 							}
 							return Run::Running;
 						}
-						Select(c.body);
-						Console("equipitem %X", kClothes);
+						On(c.body, "equipitem %X", kClothes);
 						c.Step("clothes equipitem %08X", kClothes);
 						h.sub = 2;
 						c.To(3);
@@ -1095,6 +1142,24 @@ namespace swl::selftest
 					}
 					h.staged = h.before.cache;
 					c.Step("staged route=%s mask=%s frames=%llu", h.route.c_str(), Hex2(h.staged).c_str(), static_cast<unsigned long long>(c.frame - h.stageFrame));
+					if (h.spec.exact && h.staged != h.spec.exact) {
+						h.why = "staged mask " + Hex2(h.staged) + ", the test needs exactly " + Hex2(h.spec.exact);  // review F8
+						return Run::Invalid;
+					}
+					// Review F1: something the strip must act on is still worn at the kill (all hidden: a suit; T08: a helmet).
+					const std::uint32_t needBit = h.spec.want == Want::HelmetOnly ? kMask_Helmet : kMask_Suit;
+					bool                hiddenWorn = false;
+					for (const Item& it : h.before.items) {
+						hiddenWorn |= HiddenPiece(it, h.staged) && (it.bits & needBit) != 0;
+					}
+					if (!hiddenWorn) {
+						h.why = std::string("staged, but no hidden ") + (needBit == kMask_Helmet ? "helmet" : "suit") + " is worn at the kill (mask " +
+						        Hex2(h.staged) + ")";
+						return Run::Invalid;
+					}
+					if (const Item* suit = WornWith(h.before, kMask_Suit)) {
+						h.suit = LayoutOf(h.before, *suit);  // review F3: at the kill
+					}
 					Out("FACT hide route=%s av.alone=%d id=%08X mask=%s", h.route.c_str(), h.avAlone, c.body, Hex2(h.staged).c_str());
 					h.playerForms.clear();
 					h.playerCounts.clear();
@@ -1143,7 +1208,7 @@ namespace swl::selftest
 			Hide& h = g_hide[0];
 			if (c.phase == 0 && c.step == 0) {
 				h = Hide{};
-				h.spec = { "", true, Want::AllHidden, Spare::None };
+				h.spec = { "", true, Want::AllHidden, Spare::None, 0 };
 				c.step = 1;
 			}
 			if (c.phase < kPhaseTake) {
@@ -1175,6 +1240,10 @@ namespace swl::selftest
 				std::uint32_t count = 0;
 				const Take    t = TakeItem(actor, c.form, Player(), count);
 				c.Step("take item=%08X %s count=%u", c.form, TakeName(t), count);
+				if (t == Take::NoHandle) {
+					c.End(Result::Invalid, "take: the engine gave no stack handle");  // engine side, as T03 (review F9)
+					return;
+				}
 				if (t != Take::Taken) {
 					c.Check("take.taken", false, TakeName(t), "taken");
 					c.EndByChecks("route " + h.route);
@@ -1225,22 +1294,25 @@ namespace swl::selftest
 			}
 		}
 
-		void T06(Ctx& c) { OneHidden(c, { "", false, Want::AllHidden, Spare::None }); }
-		void T08(Ctx& c) { OneHidden(c, { "", false, Want::HelmetOnly, Spare::None }); }
+		void T06(Ctx& c) { OneHidden(c, { "", false, Want::AllHidden, Spare::None, 0x18 }); }
+		void T08(Ctx& c) { OneHidden(c, { "", false, Want::HelmetOnly, Spare::None, 0 }); }
 
 		// ------------------------------------------------------------ T07 hidden.spare
 
-		// Two bodies in turn: "found" (spare after the worn suit: the strip removes the worn one, the spare stays) and
-		// "earlier" (the worn suit behind a spare: the strip refuses and deletes nothing). The layout each one actually
-		// got decides what is expected of it; a case whose layout is not the one asked for leaves the row INVALID
-		// unless a check failed.
+		// Two bodies in turn, each with a second copy of its worn suit's form. Run 4: `additem` of that form stacks into
+		// the worn entry (entries=1, worn.total=2), and `unequipitem` + `equipitem` wear the whole stack again. The
+		// engine's entry equality (0x63F060: object, flag 0x20, quest item, playability, instance data, extras; not the
+		// worn bits) merges any copy the console can add, so a separate spare entry (the strip's "found with a spare
+		// after it" and "earlier copy" layouts) cannot be staged from the console: those stay HostTest cases. Body 1
+		// ("stack") must die with the stacked layout and is graded on it (owner ruling 2026-12-21: one copy deleted, the
+		// rest still worn). Body 2 ("restack") is graded on whatever layout it has at the kill, which it names.
 		void T07(Ctx& c)
 		{
-			const std::uint32_t k = c.step >= 2 ? 1u : 0u;  // step: 0 new, 1 found running, 2 earlier new, 3 earlier running
+			const std::uint32_t k = c.step >= 2 ? 1u : 0u;  // step: 0 new, 1 stack running, 2 restack new, 3 restack running
 			Hide&               h = g_hide[k];
 			if (c.step == 0 || c.step == 2) {
 				h = Hide{};
-				h.spec = k == 0 ? HideSpec{ "found.", false, Want::AllHidden, Spare::After } : HideSpec{ "earlier.", false, Want::AllHidden, Spare::Before };
+				h.spec = k == 0 ? HideSpec{ "stack.", false, Want::AllHidden, Spare::Stack, 0 } : HideSpec{ "restack.", false, Want::AllHidden, Spare::Restack, 0 };
 				c.phase = 0;
 				c.phaseFrame = c.frame;
 				c.inRow = 0;
@@ -1252,9 +1324,8 @@ namespace swl::selftest
 			}
 			if (r == Run::Invalid) {
 				h.why = h.why.empty() ? "invalid" : h.why;
-			} else {
-				const Expect asked = k == 0 ? Expect::Found : Expect::EarlierCopy;
-				h.why = h.expect == asked ? "" : std::string("layout ") + ExpectName(h.expect) + ", not " + ExpectName(asked) + " (" + h.layout + ")";
+			} else if (k == 0 && h.suit.expect != Expect::Stacked) {
+				h.why = std::string("layout ") + ExpectName(h.suit.expect) + ", not stacked (" + h.suit.text + ")";
 			}
 			if (k == 0) {
 				c.step = 2;
@@ -1264,7 +1335,7 @@ namespace swl::selftest
 			bool        invalid = false;
 			for (std::uint32_t i = 0; i < 2; ++i) {
 				const Hide& x = g_hide[i];
-				reason += std::string(i ? "; " : "") + (i ? "earlier: " : "found: ") + (x.why.empty() ? std::string(ExpectName(x.expect)) + " ok" : x.why);
+				reason += std::string(i ? "; " : "") + (i ? "restack: " : "stack: ") + (x.why.empty() ? std::string(ExpectName(x.suit.expect)) + " ok" : x.why);
 				invalid |= !x.why.empty();
 			}
 			if (c.bad == 0 && invalid) {
@@ -1316,6 +1387,11 @@ namespace swl::selftest
 			const Snapshot    after = Snap(actor, true);
 			std::string       none;
 			const bool        noMask = SawLine(c.mark, "strip " + id + " none:", nullptr, &none);
+			// Review F4: the job must have decided (its clothes line, or the strip's "none:"); else nothing was graded.
+			if (!noMask && !SawLine(c.mark, "clothes " + id + " ")) {
+				c.End(Result::Invalid, "the clothes job wrote no line for the body in " + Num(kNoMaskSettle) + " frames (no clothes and no strip none: line)");
+				return;
+			}
 			const std::vector<std::string> lines = LinesSince(c.mark, "strip " + id + " item=");
 			// Every piece named by a strip line without FAILED is gone by one, with no world reference; every other piece
 			// the body carried at the kill (or got since: the outfit may come with the 3D) is still there.
@@ -1330,7 +1406,12 @@ namespace swl::selftest
 				removed.push_back(form);
 				std::uint32_t out = kNoHandle;
 				const bool    called = StripTapOf(c.count, c.body, form, out);
-				c.Check(("removed." + Hex8(form) + ".not.worn").c_str(), !WornForm(after, form), WornForm(after, form) ? "worn" : "not worn", "not worn");
+				if (l.find(" one of ") != std::string::npos) {
+					// A stacked piece (one copy of the worn stack deleted): the rest stays worn.
+					c.Check(("removed." + Hex8(form) + ".rest.still.worn").c_str(), WornForm(after, form), WornForm(after, form) ? "worn" : "not worn", "worn");
+				} else {
+					c.Check(("removed." + Hex8(form) + ".not.worn").c_str(), !WornForm(after, form), WornForm(after, form) ? "worn" : "not worn", "not worn");
+				}
 				c.Check(("removed." + Hex8(form) + ".no.world.ref").c_str(), called && out == 0, called ? Hex8(out) : "no removal call", "out handle 00000000");
 			}
 			std::uint32_t changed = 0;
@@ -1418,8 +1499,7 @@ namespace swl::selftest
 				}
 				FactDeath(c);
 				c.before = Snap(actor, false);  // after the first death
-				Select(c.body);
-				Console("resurrect");
+				On(c.body, "resurrect");
 				c.Step("resurrect life=%u suits=%u clothes=%u", LifeOf(actor), CountWith(c.before, kMask_Suit), CountWith(c.before, kMask_Body));
 				c.inRow = 0;
 				c.To(4);
@@ -1480,6 +1560,859 @@ namespace swl::selftest
 				}
 			}
 		}
+		// ============================================================ ST-C (T11 to T16)
+
+		constexpr std::uint32_t kCitizen = 0x001591EA;  // LvlCitizen_UC (DATA)
+		constexpr std::uint32_t kGuard = 0x000BDA71;    // LvlCitizen_UC_BECrew_Security (DATA)
+		constexpr std::uint32_t kHat = 0x00030B4B;      // Clothes_Matteo_Hat (DATA), ArmorTypeApparelHead
+		constexpr std::uint64_t kStateWait = 300;       // frames a life state change is waited for (plan 4.7, 4.8)
+		constexpr std::uint64_t kWatchFrames = 600;     // T15 after the load, T16 after the return
+		constexpr std::uint64_t kInWorldFrames = 120;   // in the world, frames in a row (plan 4.10)
+		constexpr std::uint64_t kTravelFrames = 300;    // T16: frames in a row in the world after a coc (plan 4.11)
+		constexpr std::uint64_t kTravelSeconds = 180;   // T16: a coc that has not arrived after this is INVALID
+		constexpr std::uint64_t kLoadSeconds = 60;      // T15: save, then load, each (plan 4.10)
+		constexpr std::uint64_t kLoadGapMs = 1000;      // T15: a Tick this long after the last one: the load ran
+
+		using Clock = std::chrono::steady_clock;
+		std::uint64_t SecondsSince(Clock::time_point t)
+		{
+			return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - t).count());
+		}
+
+		// A second spawn inside one test (phases issue -> wait -> next). 1 done (id set, phase next), 0 waiting, -1 why.
+		int SpawnMore(Ctx& c, std::uint32_t base, std::uint32_t issue, std::uint32_t wait, std::uint32_t next, std::uint32_t& id, std::string& why)
+		{
+			if (c.phase == issue) {
+				c.ticket = SpawnIssue(base);
+				if (c.ticket == kNoTicket) {
+					why = "spawn: an earlier spawn is still open";
+					return -1;
+				}
+				c.Step("spawn queued base=%08X ticket=%u", base, c.ticket);
+				c.To(wait);
+				return 0;
+			}
+			const int r = SpawnResult(c.ticket, id, why);
+			if (r == 0) {
+				if (c.In() >= kSpawnWait) {
+					why = "spawn: placeatme had not run after " + Num(kSpawnWait) + " frames; a late actor is still removed by the cleanup";
+					return -1;
+				}
+				return 0;
+			}
+			if (r < 0) {
+				why = "spawn: " + why;
+				return -1;
+			}
+			c.Step("spawn id=%08X base=%08X frames=%llu", id, base, static_cast<unsigned long long>(c.In()));
+			c.inRow = 0;
+			c.To(next);
+			return 1;
+		}
+
+		// ------------------------------------------------------------ T11 unconscious, T12 bleedout
+
+		// Plan 4.7 / 4.8: the living actor is put in the state by a console line; the test reports the life state it
+		// reaches and checks that the mod treats it as living: not Eligible, the worn suit's listing unchanged
+		// (LootableCount = total - 1, as T01), the mask unchanged, no strip or clothes line.
+		void StateTest(Ctx& c, const char* command, const char* fact)
+		{
+			if (SpawnStep(c, kPirate)) {
+				return;
+			}
+			void* const actor = BodyOr(c, c.phase < 3 ? Result::Invalid : Result::Fail, "the actor no longer resolves");
+			if (!actor) {
+				return;
+			}
+			switch (c.phase) {
+			case 1:
+				{
+					const int ready = WaitReady(c, actor);
+					if (ready < 0) {
+						c.End(Result::Invalid, "no process or mask after 600 frames");
+					} else if (ready > 0) {
+						c.before = Snap(actor, true);
+						c.mask = c.before.cache;
+						if (!WornWith(c.before, kMask_Suit)) {
+							c.End(Result::Invalid, "the pirate wears no suit");
+							return;
+						}
+						c.mark = LineMark();
+						On(c.body, "%s", command);
+						c.Step("%s life=%u mask=%s", command, LifeOf(actor), Hex2(c.mask).c_str());
+						c.To(2);
+					}
+					return;
+				}
+			case 2:
+				{
+					const std::uint32_t life = LifeOf(actor);
+					if (life != 0) {
+						c.count = life;
+						c.Step("life %u after %llu frames", life, static_cast<unsigned long long>(c.In()));
+						c.To(3);
+					} else if (c.In() >= kStateWait) {
+						Out("FACT %s life=0", fact);
+						c.End(Result::Invalid, std::string(command) + " did not change the life state in " + Num(kStateWait) + " frames");
+					}
+					return;
+				}
+			default:
+				{
+					if (c.In() < kAfterSettle) {
+						return;
+					}
+					const std::uint32_t life = LifeOf(actor);
+					const Snapshot      s = Snap(actor, true);
+					Out("FACT %s life=%u", fact, life);
+					const Item* suit = WornWith(s, kMask_Suit);
+					c.Check("life.held", life == c.count, Num(life), Num(c.count));
+					c.Check("not.eligible", !Eligible(actor), Eligible(actor) ? "eligible" : "not eligible", "not eligible");
+					c.Check("suit.lootable", suit && suit->lootable + 1 == suit->total, suit ? Num(suit->lootable) : "no worn suit",
+						suit ? Num(suit->total - 1) : "total - 1");
+					c.Check("mask.unchanged", s.cache == c.mask, Hex2(s.cache), Hex2(c.mask));
+					const std::string id = Id8(c.body);
+					std::string       line;
+					const bool        wrote = SawLine(c.mark, "strip " + id + " ", nullptr, &line) || SawLine(c.mark, "clothes " + id + " ", nullptr, &line);
+					c.Check("no.mod.lines", !wrote, wrote ? line : "none", "no strip or clothes line");
+					c.EndByChecks("life " + Num(life) + (IsDeadState(life) ? " (a dead state)" : ""));
+					return;
+				}
+			}
+		}
+
+		void T11(Ctx& c) { StateTest(c, "setunconscious 1", "unconscious"); }
+		void T12(Ctx& c) { StateTest(c, "forcebleedout", "bleedout"); }
+
+		// ------------------------------------------------------------ T13 npc.take
+
+		// Plan 4.5 with a living spawned actor as the destination: J dies, K lives; J's suit is taken into K.
+		struct NpcTake
+		{
+			std::uint32_t k = 0;
+			std::uint32_t kBefore = 0;
+		};
+		NpcTake g_npc;
+
+		void T13(Ctx& c)
+		{
+			if (c.phase == 0) {
+				g_npc = {};
+			}
+			if (SpawnStep(c, kPirate)) {
+				return;
+			}
+			void* const actor = BodyOr(c, c.phase < 4 ? Result::Invalid : Result::Fail, "the body no longer resolves");
+			if (!actor) {
+				return;
+			}
+			switch (c.phase) {
+			case 1:
+				{
+					const int ready = WaitReady(c, actor);
+					if (ready < 0) {
+						c.End(Result::Invalid, "no process or mask after 600 frames");
+					} else if (ready > 0) {
+						c.mask = CacheOf(actor);
+						KillNow(c);
+						c.To(2);
+					}
+					return;
+				}
+			case 2:
+				if (SampleDeath(c, actor)) {
+					c.To(3);
+				}
+				return;
+			case 3:
+				if (c.In() < kAfterSettle) {
+					SampleDeath(c, actor);
+					return;
+				}
+				if (KillDidNotTake(c, actor)) {
+					return;
+				}
+				FactDeath(c);
+				c.To(10);
+				[[fallthrough]];
+			case 10:
+			case 11:
+				{
+					std::string why;
+					const int   r = SpawnMore(c, kPirate, 10, 11, 12, g_npc.k, why);
+					if (r < 0) {
+						c.End(Result::Invalid, "taker " + why);
+					}
+					return;
+				}
+			case 12:
+				{
+					void* const taker = Fixture(g_npc.k);
+					if (!taker) {
+						c.End(Result::Invalid, "the taker no longer resolves");
+						return;
+					}
+					const int ready = WaitReady(c, taker);
+					if (ready < 0) {
+						c.End(Result::Invalid, "the taker has no process or mask after 600 frames");
+						return;
+					}
+					if (ready == 0) {
+						return;
+					}
+					const Snapshot s = Snap(actor, false);
+					const Item*    suit = WornWith(s, kMask_Suit);
+					if (!suit) {
+						c.End(Result::Invalid, "the body wears no suit to take");
+						return;
+					}
+					c.form = suit->form;
+					c.mask = s.cache;
+					c.before = s;
+					g_npc.kBefore = CarriedOf(Snap(taker, false), c.form);
+					c.playerBefore = PlayerCount(c.form);
+					c.mark = LineMark();
+					std::uint32_t count = 0;
+					const Take    t = TakeItem(actor, c.form, taker, count);
+					c.Step("take item=%08X into=%08X %s count=%u", c.form, g_npc.k, TakeName(t), count);
+					if (t == Take::NoHandle) {
+						c.End(Result::Invalid, "take: the engine gave no stack handle");
+						return;
+					}
+					if (t != Take::Taken) {
+						c.Check("taken", false, TakeName(t), "taken");
+						c.EndByChecks();
+						return;
+					}
+					c.count = count;
+					c.To(13);
+					return;
+				}
+			default:
+				{
+					const std::uint32_t want = RuleForTheDead(c.mask, mask::ReadWorn(actor));
+					const std::uint32_t cache = CacheOf(actor);
+					const std::string   s9 = "S9 unequip " + Id8(c.body) + " item=" + Hex8(c.form) + " by=npc";
+					const bool          s9Seen = SawLine(c.mark, s9);
+					if (!((cache == want && s9Seen) || c.In() >= kMaskWait)) {
+						return;
+					}
+					void* const    taker = Fixture(g_npc.k);
+					const Snapshot after = Snap(actor, false);
+					c.Check("s9.line", s9Seen, s9Seen ? "seen" : "none", s9);
+					c.Check("cache", cache == want, Hex2(c.mask) + "->" + Hex2(cache), Hex2(c.mask) + "->" + Hex2(want));
+					if (c.mask == 0x07) {
+						c.Check("cache.0E", cache == 0x0E, Hex2(cache), "0E");
+					}
+					c.Check("gone.from.body", CarriedOf(after, c.form) + c.count == CarriedOf(c.before, c.form), Num(CarriedOf(after, c.form)),
+						Num(CarriedOf(c.before, c.form) - c.count));
+					const std::uint32_t held = taker ? CarriedOf(Snap(taker, false), c.form) : 0;
+					c.Check("taker.holds", taker && held == g_npc.kBefore + c.count, taker ? Num(held) : "taker gone", Num(g_npc.kBefore + c.count));
+					const std::uint32_t player = PlayerCount(c.form);
+					c.Check("player.unchanged", player == c.playerBefore, Num(player), Num(c.playerBefore));
+					c.EndByChecks("cache " + Hex2(c.mask) + "->" + Hex2(cache));
+					return;
+				}
+			}
+		}
+
+		// ------------------------------------------------------------ T14 civilians
+
+		// L (citizen, given the hat when it wears no head apparel) and M (guard), each spawned, readied and killed in turn;
+		// then every worn piece of each is taken as quick loot takes it. Clothes and hat listed; with no suit worn the
+		// clothes job writes `none: no suit worn`; after the takes the cache is 18 and nothing is worn.
+		struct Civilian
+		{
+			std::uint32_t id = 0;
+			std::uint32_t mask = 0;      // at the kill
+			bool          suit = false;  // a suit worn at the kill
+			std::uint64_t mark = 0;      // lines from its kill on
+			std::string   why;
+		};
+		struct Civilians
+		{
+			Civilian                   b[2];
+			std::uint32_t              i = 0;  // body being staged or checked
+			std::vector<std::uint32_t> order;  // forms to take from b[i]
+			std::uint32_t              take = 0;
+		};
+		Civilians g_civ;
+
+		void T14(Ctx& c)
+		{
+			// Phases per body (base 20 * body): +0 issue, +1 wait, +2 ready, +3 hat additem, +4 hat equip, +5 hat worn, +6
+			// settle, +7 after settle. Then 60.. takes.
+			if (c.phase == 0) {
+				g_civ = {};
+				c.To(20);
+			}
+			if (c.phase >= 20 && c.phase < 60) {
+				const std::uint32_t k = c.phase / 20 - 1, p = c.phase % 20;
+				Civilian&           b = g_civ.b[k];
+				const std::uint32_t base = k == 0 ? kCitizen : kGuard;
+				if (p <= 1) {
+					std::string why;
+					const int   r = SpawnMore(c, base, 20 * (k + 1), 20 * (k + 1) + 1, 20 * (k + 1) + 2, b.id, why);
+					if (r < 0) {
+						c.End(Result::Invalid, std::string(k ? "M " : "L ") + why);
+					} else if (r > 0) {
+						c.body = b.id;
+					}
+					return;
+				}
+				void* const actor = BodyOr(c, p < 6 ? Result::Invalid : Result::Fail, "the body no longer resolves");
+				if (!actor) {
+					return;
+				}
+				const Snapshot s = Snap(actor, false);
+				switch (p) {
+				case 2:
+					{
+						const int ready = WaitReady(c, actor);
+						if (ready < 0) {
+							c.End(Result::Invalid, std::string(k ? "M" : "L") + ": no process or mask after 600 frames");
+							return;
+						}
+						if (ready == 0) {
+							return;
+						}
+						c.Step("%s ready id=%08X mask=%s head=%d body=%d suit=%d", k ? "M" : "L", b.id, Hex2(s.cache).c_str(), WornWith(s, kMask_Head) != nullptr,
+							WornWith(s, kMask_Body) != nullptr, WornWith(s, kMask_Suit) != nullptr);
+						if (k == 0 && !WornWith(s, kMask_Head)) {
+							c.count = CarriedOf(s, kHat);
+							On(b.id, "additem %X 1", kHat);
+							c.To(20 * (k + 1) + 3);
+							return;
+						}
+						c.To(20 * (k + 1) + 5);
+						return;
+					}
+				case 3:
+					if (CarriedOf(s, kHat) <= c.count) {
+						if (c.In() >= kStageWait) {
+							c.End(Result::Invalid, "L: additem of the hat did not take");
+						}
+						return;
+					}
+					On(b.id, "equipitem %X", kHat);
+					c.To(20 * (k + 1) + 4);
+					return;
+				case 4:
+					if (!WornForm(s, kHat)) {
+						if (c.In() >= kStageWait) {
+							c.End(Result::Invalid, "L: equipitem of the hat did not take");
+						}
+						return;
+					}
+					c.Step("L hat worn frames=%llu mask=%s", static_cast<unsigned long long>(c.In()), Hex2(s.cache).c_str());
+					c.To(20 * (k + 1) + 5);
+					return;
+				case 5:
+					b.mask = s.cache;
+					b.suit = WornWith(s, kMask_Suit) != nullptr;
+					c.mask = b.mask;
+					KillNow(c);
+					b.mark = c.mark;
+					c.To(20 * (k + 1) + 6);
+					return;
+				case 6:
+					if (SampleDeath(c, actor)) {
+						c.To(20 * (k + 1) + 7);
+					}
+					return;
+				default:
+					{
+						if (c.In() < kAfterSettle) {
+							SampleDeath(c, actor);
+							return;
+						}
+						if (KillDidNotTake(c, actor)) {
+							return;
+						}
+						FactDeath(c);
+						const Snapshot    after = Snap(actor, true);
+						const std::string n = k ? "M." : "L.";
+						const std::string id = Id8(b.id);
+						std::uint32_t     worn = 0, unlisted = 0;
+						std::string       which;
+						for (const Item& it : after.items) {
+							if (it.type == kType_Armor && it.worn) {
+								++worn;
+								if (!it.listed) {
+									++unlisted;
+									which += " " + Hex8(it.form);
+								}
+							}
+						}
+						c.Check((n + "worn.listed").c_str(), worn > 0 && unlisted == 0, Num(worn - unlisted) + "/" + Num(worn) + which, "every worn piece");
+						const Item* clothes = WornWith(after, kMask_Body);
+						const Item* head = WornWith(after, kMask_Head);
+						c.Check((n + "clothes.listed").c_str(), clothes && clothes->listed, clothes ? (clothes->listed ? "listed" : "not listed") : "not worn",
+							"worn, listed");
+						if (k == 0) {
+							c.Check((n + "hat.listed").c_str(), head && head->listed, head ? (head->listed ? "listed" : "not listed") : "not worn", "worn, listed");
+						}
+						if (!b.suit) {
+							std::string line;
+							const bool  none = SawLine(b.mark, "clothes " + id + " none: no suit worn", nullptr, &line);
+							if (!none) {
+								SawLine(b.mark, "clothes " + id + " ", nullptr, &line);
+							}
+							c.Check((n + "clothes.none").c_str(), none, line.empty() ? "none" : line, "clothes " + id + " none: no suit worn");
+						} else {
+							c.Step("%s wore a suit at the kill (mask %s): no `none: no suit worn` expected", k ? "M" : "L", Hex2(b.mask).c_str());
+						}
+						if (k == 0) {
+							c.To(40);
+						} else {
+							g_civ.i = 0;
+							c.To(60);
+						}
+						return;
+					}
+				}
+			}
+			// Takes: every worn ARMO of b[i], clothes and hat first, each as quick loot takes it, the cache waited for.
+			Civilian&   b = g_civ.b[g_civ.i];
+			void* const actor = Fixture(b.id);
+			const std::string n = g_civ.i ? "M." : "L.";
+			if (!actor) {
+				c.Check((n + "body.resolves").c_str(), false, "gone", Hex8(b.id));
+				c.EndByChecks();
+				return;
+			}
+			c.body = b.id;
+			if (c.phase == 60) {
+				const Snapshot s = Snap(actor, false);
+				g_civ.order.clear();
+				for (const std::uint32_t bit : { kMask_Body, kMask_Head, kMask_Suit, kMask_Helmet, kMask_Pack }) {
+					const Item* it = WornWith(s, bit);
+					if (it && std::find(g_civ.order.begin(), g_civ.order.end(), it->form) == g_civ.order.end()) {
+						g_civ.order.push_back(it->form);
+					}
+				}
+				for (const Item& it : s.items) {
+					if (it.type == kType_Armor && it.worn && std::find(g_civ.order.begin(), g_civ.order.end(), it.form) == g_civ.order.end()) {
+						g_civ.order.push_back(it.form);
+					}
+				}
+				g_civ.take = 0;
+				c.To(g_civ.order.empty() ? 63 : 61);
+				return;
+			}
+			if (c.phase == 61) {
+				c.form = g_civ.order[g_civ.take];
+				c.before = Snap(actor, false);
+				c.mask = c.before.cache;
+				c.flag = WasWorn(c.before, c.form);
+				c.playerBefore = PlayerCount(c.form);
+				c.mark = LineMark();
+				std::uint32_t count = 0;
+				const Take    t = TakeItem(actor, c.form, Player(), count);
+				c.Step("%stake item=%08X %s count=%u", n.c_str(), c.form, TakeName(t), count);
+				if (t == Take::NoHandle) {
+					c.End(Result::Invalid, "take: the engine gave no stack handle");
+					return;
+				}
+				if (t == Take::Taken) {
+					NoteTaken(c.form, count);
+					c.count = count;
+					c.To(62);
+					return;
+				}
+				c.Check((n + Hex8(c.form) + ".taken").c_str(), false, TakeName(t), "taken");
+				c.To(++g_civ.take < g_civ.order.size() ? 61 : 63);
+				return;
+			}
+			if (c.phase == 62) {
+				const std::uint32_t want = RuleForTheDead(c.mask, mask::ReadWorn(actor));
+				const std::uint32_t cache = CacheOf(actor);
+				const std::string   s9 = "S9 unequip " + Id8(b.id) + " item=" + Hex8(c.form) + " by=player";
+				const bool          s9Seen = SawLine(c.mark, s9);
+				if (!((cache == want && (s9Seen || !c.flag)) || c.In() >= kMaskWait)) {
+					return;
+				}
+				const std::string t = n + Hex8(c.form) + ".";
+				c.Check((t + "cache").c_str(), cache == want, Hex2(cache), Hex2(want));
+				const std::uint32_t player = PlayerCount(c.form);
+				c.Check((t + "player.got").c_str(), player == c.playerBefore + c.count, Num(player), Num(c.playerBefore + c.count));
+				if (c.flag) {
+					c.Check((t + "s9.line").c_str(), s9Seen, s9Seen ? "seen" : "none", s9);
+				}
+				c.To(++g_civ.take < g_civ.order.size() ? 61 : 63);
+				return;
+			}
+			// 63: after the last take of this body.
+			const Snapshot s = Snap(actor, false);
+			std::uint32_t  worn = 0;
+			std::string    which;
+			for (const Item& it : s.items) {
+				if (it.type == kType_Armor && it.worn) {
+					++worn;
+					which += " " + Hex8(it.form);
+				}
+			}
+			c.Check((n + "nothing.worn").c_str(), worn == 0, Num(worn) + which, "0");
+			c.Check((n + "cache.18").c_str(), s.cache == 0x18, Hex2(s.cache), "18");
+			if (g_civ.i == 0) {
+				g_civ.i = 1;
+				c.To(60);
+				return;
+			}
+			c.EndByChecks("L " + Hex2(g_civ.b[0].mask) + (g_civ.b[0].suit ? " suit" : "") + ", M " + Hex2(g_civ.b[1].mask) + (g_civ.b[1].suit ? " suit" : ""));
+		}
+
+		// ------------------------------------------------------------ bodies (T15, T16)
+
+		// One registered fixture as it is now: dead bodies only (T15 and T16 look at "every body"), ids kept, the
+		// process pointer only to compare.
+		struct Body
+		{
+			std::uint32_t id = 0;
+			const void*   process = nullptr;
+			Snapshot      snap;
+		};
+
+		std::vector<Body> DeadBodies(bool listing)
+		{
+			std::vector<Body> out;
+			for (const std::uint32_t id : FixtureIds()) {
+				void* const actor = Fixture(id);
+				if (!actor || Disabled(actor) || !IsDeadState(LifeOf(actor))) {
+					continue;
+				}
+				Body b;
+				b.id = id;
+				b.process = Ptr(actor, kActor_Process);
+				b.snap = Snap(actor, listing);
+				out.push_back(std::move(b));
+			}
+			return out;
+		}
+
+		// Per form: carried total, worn copies' entries, listed entries. Entries are compared by form, not pointer: a
+		// load or a cell reload may make new entry and instance objects.
+		std::string FormSummary(const Snapshot& s, bool listing)
+		{
+			std::vector<std::uint32_t> forms;
+			for (const Item& it : s.items) {
+				if (std::find(forms.begin(), forms.end(), it.form) == forms.end()) {
+					forms.push_back(it.form);
+				}
+			}
+			std::sort(forms.begin(), forms.end());
+			std::string out;
+			for (const std::uint32_t f : forms) {
+				std::uint32_t worn = 0, listed = 0;
+				for (const Item& it : s.items) {
+					if (it.form == f) {
+						worn += it.worn ? 1u : 0u;
+						listed += it.listed ? 1u : 0u;
+					}
+				}
+				out += " " + Hex8(f) + "x" + Num(CarriedOf(s, f)) + (worn ? "w" + Num(worn) : "") + (listing && listed ? "l" + Num(listed) : "");
+			}
+			return out.empty() ? " (empty)" : out;
+		}
+
+		// Every body of `was` against now: inventory per form (and listing), the cache when the body has a process now.
+		void CheckBodies(Ctx& c, const std::vector<Body>& was, bool listing, std::uint64_t mark, const char* tag)
+		{
+			for (const Body& b : was) {
+				const std::string n = std::string(tag) + Id8(b.id) + ".";
+				void* const       actor = Fixture(b.id);
+				if (!actor) {
+					c.Check((n + "resolves").c_str(), false, "gone", Hex8(b.id));
+					continue;
+				}
+				const Snapshot    now = Snap(actor, listing);
+				const std::string before = FormSummary(b.snap, listing), after = FormSummary(now, listing);
+				c.Check((n + "inventory").c_str(), before == after, after, before);
+				if (now.process) {
+					c.Check((n + "cache").c_str(), now.cache == b.snap.cache, Hex2(now.cache), Hex2(b.snap.cache));
+				} else {
+					c.Step("%scache not graded: no process now (cache %s before)", n.c_str(), Hex2(b.snap.cache).c_str());
+				}
+				std::string line;
+				const bool  repair = SawLine(mark, "repair " + Id8(b.id) + " ", nullptr, &line);
+				c.Check((n + "no.repair").c_str(), !repair, repair ? line : "none", "no repair line");
+			}
+		}
+
+		// ------------------------------------------------------------ T15 save.load
+
+		// Plan 4.10. The profile has no save of its own: the run makes one (kRunSave), kills the marker N and loads it in
+		// the same Tick, waits for the load (N alive again, the player in the world 120 frames in a row), watches 600
+		// frames and checks. The run survives the load: this DLL's state is in memory; fixtures are found again by id
+		// (OBSERVED, game run 1: dynamic references keep their ids across a load); nothing is selected (lines carry the
+		// reference). The save's files are deleted once the load is done (and at Finish). INFERRED (plan 2.2): tgm, tcai
+		// and tdetect are session state, not saved, and stay as they were across the load.
+		struct SaveLoad
+		{
+			std::vector<Body> bodies;
+			Snapshot          marker;  // N at the save
+			GameMessages      msg;     // at the save line, then at the load line
+			Clock::time_point since;
+			bool              seen = false;  // the load ran
+			bool              markerDied = false;
+			std::uint32_t     noCell = 0;
+			std::string       signals;
+			std::uint64_t     loadMs = 0;
+		};
+		SaveLoad g_sl;
+
+		void T15(Ctx& c)
+		{
+			if (c.phase == 0) {
+				g_sl = SaveLoad{};
+			}
+			if (SpawnStep(c, kPirate)) {
+				return;
+			}
+			void* const actor = Fixture(c.body);
+			switch (c.phase) {
+			case 1:
+				{
+					if (!actor) {
+						c.End(Result::Invalid, "the marker no longer resolves");
+						return;
+					}
+					const int ready = WaitReady(c, actor);
+					if (ready < 0) {
+						c.End(Result::Invalid, "no process or mask after 600 frames");
+						return;
+					}
+					if (ready == 0) {
+						return;
+					}
+					g_sl.bodies = DeadBodies(true);
+					g_sl.marker = Snap(actor, false);
+					g_sl.msg = Messages();
+					g_sl.since = Clock::now();
+					Console("save %s", kRunSave);
+					NoteRunSave();
+					c.Step("save %s bodies=%zu marker=%08X", kRunSave, g_sl.bodies.size(), c.body);
+					c.inRow = 0;
+					c.To(2);
+					return;
+				}
+			case 2:
+				{
+					// The save: its SFSE message, or 600 frames; then nothing queued and the player in the world 120 frames.
+					const bool saved = Messages().saves > g_sl.msg.saves || c.In() >= 600;
+					c.inRow = saved && ConsolePending() == 0 && PlayerInWorld() ? c.inRow + 1 : 0;
+					if (c.inRow < kInWorldFrames) {
+						if (SecondsSince(g_sl.since) >= kLoadSeconds) {
+							c.End(Result::Invalid, "save: not done after " + Num(kLoadSeconds) + " s");
+						}
+						return;
+					}
+					if (!actor || LifeOf(actor) != 0) {
+						c.End(Result::Invalid, "the marker is not alive at the load");
+						return;
+					}
+					c.Step("saved frames=%llu message=%d", static_cast<unsigned long long>(c.In()), Messages().saves > g_sl.msg.saves);
+					// Plan 4.10 step 2: kill the marker and load in the same Tick; touch nothing more in this one.
+					g_sl.msg = Messages();
+					g_sl.since = Clock::now();
+					c.mark = LineMark();
+					Kill(c.body);
+					Console("load %s", kRunSave);
+					c.To(3);
+					return;
+				}
+			case 3:
+				{
+					// Until the load is seen, the line mark follows each Tick: the mod logs only from the frame seat, before
+					// this Tick, so lines from the first Tick after the load on are the ones after it.
+					if (!g_sl.seen) {
+						const GameMessages m = Messages();
+						const bool         alive = actor && LifeOf(actor) == 0;
+						g_sl.markerDied |= actor && IsDeadState(LifeOf(actor));
+						g_sl.noCell += PlayerInWorld() ? 0u : 1u;
+						std::string signals;
+						signals += m.loads > g_sl.msg.loads ? " message" : "";
+						// A gap alone is not the load while the marker is still dead from the kill (a hitch before it).
+						signals += TickGapMs() >= kLoadGapMs && !(g_sl.markerDied && !alive) ? " gap=" + Num(TickGapMs()) + "ms" : "";
+						signals += g_sl.markerDied && alive ? " revived" : "";
+						signals += !PlayerInWorld() ? " nocell" : "";
+						if (signals.empty()) {
+							c.mark = LineMark();
+							if (SecondsSince(g_sl.since) >= kLoadSeconds) {
+								c.End(Result::Invalid, "load: not seen after " + Num(kLoadSeconds) + " s (no PostLoadGame message, no gap, the marker not revived)");
+							}
+							return;
+						}
+						g_sl.seen = true;
+						g_sl.signals = signals;
+						g_sl.loadMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_sl.since).count());
+						c.Step("load seen:%s after %llu ms", signals.c_str(), static_cast<unsigned long long>(g_sl.loadMs));
+						c.inRow = 0;
+					}
+					g_sl.noCell += PlayerInWorld() ? 0u : 1u;
+					const bool ok = actor && LifeOf(actor) == 0 && PlayerInWorld();
+					c.inRow = ok ? c.inRow + 1 : 0;
+					if (c.inRow >= kInWorldFrames) {
+						DeleteRunSave("after the load");
+						c.To(4);
+					} else if (SecondsSince(g_sl.since) >= kLoadSeconds) {
+						c.End(Result::Invalid, std::string("load: ") + (actor ? "the marker is not alive (life " + Num(LifeOf(actor)) + ")" : "the marker does not resolve") +
+						                           " or the player not in the world after " + Num(kLoadSeconds) + " s");
+					}
+					return;
+				}
+			default:
+				{
+					if (c.In() < kWatchFrames) {
+						return;
+					}
+					Out("FACT load nocell.frames=%u seconds=%llu signals=%s", g_sl.noCell, static_cast<unsigned long long>(g_sl.loadMs / 1000), g_sl.signals.c_str() + 1);
+					if (!actor) {
+						c.Check("marker.resolves", false, "gone", Hex8(c.body));
+						c.EndByChecks();
+						return;
+					}
+					const Snapshot now = Snap(actor, false);
+					c.Check("marker.alive", now.life == 0, Num(now.life), "0");
+					c.Check("marker.inventory", FormSummary(now, false) == FormSummary(g_sl.marker, false), FormSummary(now, false), FormSummary(g_sl.marker, false));
+					const std::string id = Id8(c.body);
+					std::string       line;
+					const bool        strip = SawLine(c.mark, "strip " + id + " ", nullptr, &line);
+					c.Check("marker.no.strip", !strip, strip ? line : "none", "no strip line after the load");
+					line.clear();
+					const bool added = SawLine(c.mark, "clothes " + id + " added=", nullptr, &line);
+					c.Check("marker.no.clothes.added", !added, added ? line : "none", "no clothes added line after the load");
+					CheckBodies(c, g_sl.bodies, true, c.mark, "body.");
+					c.EndByChecks(Num(g_sl.bodies.size()) + " bodies, load" + g_sl.signals);
+					return;
+				}
+			}
+		}
+
+		// ------------------------------------------------------------ T16 cell.return
+
+		// Plan 4.11: coc to sAwayCell, in the world there 300 frames (and 5 s); coc back to sHomeCell, in the world in
+		// the start cell 300 frames; then sample every frame for 600 frames. Every body: inventory, listing and cache as
+		// before. Reported per body: process rebuilt (pointer compared, never followed), frames with a process and cache
+		// 0, the first non-zero cache, repair lines.
+		struct CellReturn
+		{
+			std::vector<Body>          bodies;
+			std::uint32_t              home = 0;
+			Clock::time_point          since;
+			std::string                why;  // the away trip failed: INVALID once back
+			std::vector<std::uint32_t> cache0, firstMask;
+			std::vector<std::uint64_t> firstFrame;
+		};
+		CellReturn g_cr;
+
+		void T16(Ctx& c)
+		{
+			switch (c.phase) {
+			case 0:
+				{
+					g_cr = CellReturn{};
+					g_cr.bodies = DeadBodies(true);
+					g_cr.home = CellIdOf(Player());
+					g_cr.cache0.assign(g_cr.bodies.size(), 0);
+					g_cr.firstMask.assign(g_cr.bodies.size(), 0);
+					g_cr.firstFrame.assign(g_cr.bodies.size(), 0);
+					if (g_cr.bodies.empty()) {
+						c.End(Result::Invalid, "no dead body to look at");
+						return;
+					}
+					g_cr.since = Clock::now();
+					Console("coc %s", AwayCell().c_str());
+					c.Step("coc %s from cell %08X bodies=%zu", AwayCell().c_str(), g_cr.home, g_cr.bodies.size());
+					c.inRow = 0;
+					c.To(1);
+					return;
+				}
+			case 1:
+			case 2:
+				{
+					const bool          away = c.phase == 1;
+					const std::uint32_t cell = CellIdOf(Player());
+					const bool          there = ConsolePending() == 0 && PlayerInWorld() && (away ? cell != g_cr.home && cell != 0 : cell == g_cr.home);
+					c.inRow = there ? c.inRow + 1 : 0;
+					const bool timedOut = SecondsSince(g_cr.since) >= kTravelSeconds;
+					if ((c.inRow < kTravelFrames || SecondsSince(g_cr.since) < 5) && !timedOut) {
+						return;
+					}
+					if (away) {
+						if (timedOut) {
+							g_cr.why = "coc " + AwayCell() + " did not arrive in " + Num(kTravelSeconds) + " s (cell " + Hex8(cell) + ")";
+						}
+						c.Step("away cell=%08X after %llu s%s", cell, static_cast<unsigned long long>(SecondsSince(g_cr.since)), timedOut ? " (timed out)" : "");
+						g_cr.since = Clock::now();
+						Console("coc %s", HomeCell().c_str());
+						c.inRow = 0;
+						c.To(2);
+						return;
+					}
+					if (timedOut) {
+						c.End(Result::Invalid, "coc " + HomeCell() + " did not bring the player back to " + Hex8(g_cr.home) + " in " + Num(kTravelSeconds) + " s (cell " +
+						                           Hex8(cell) + ")" + (g_cr.why.empty() ? "" : "; " + g_cr.why));
+						return;
+					}
+					c.Step("home cell=%08X after %llu s", cell, static_cast<unsigned long long>(SecondsSince(g_cr.since)));
+					if (!g_cr.why.empty()) {
+						c.End(Result::Invalid, g_cr.why);
+						return;
+					}
+					c.mark = LineMark();
+					c.To(3);
+					return;
+				}
+			default:
+				{
+					for (std::size_t i = 0; i < g_cr.bodies.size(); ++i) {
+						void* const actor = Fixture(g_cr.bodies[i].id);
+						if (!actor) {
+							continue;
+						}
+						const bool          process = HasProcess(actor);
+						const std::uint32_t cache = CacheOf(actor);
+						g_cr.cache0[i] += process && cache == 0 ? 1u : 0u;
+						if (cache && !g_cr.firstFrame[i]) {
+							g_cr.firstFrame[i] = c.In() + 1;
+							g_cr.firstMask[i] = cache;
+						}
+					}
+					if (c.In() < kWatchFrames) {
+						return;
+					}
+					for (std::size_t i = 0; i < g_cr.bodies.size(); ++i) {
+						const Body& b = g_cr.bodies[i];
+						void* const actor = Fixture(b.id);
+						const auto  repairs = LinesSince(c.mark, "repair " + Id8(b.id) + " ");
+						Out("FACT cellreturn id=%08X process.rebuilt=%d cache0.frames=%u first.mask=%s first.frame=%s repair.lines=%zu", b.id,
+							actor && Ptr(actor, kActor_Process) != b.process, g_cr.cache0[i], Hex2(g_cr.firstMask[i]).c_str(),
+							g_cr.firstFrame[i] ? Num(g_cr.firstFrame[i]).c_str() : "none", repairs.size());
+					}
+					// Repair lines are reported (FACT), not graded here: a cell return may rebuild the process and the mod's
+					// repair job may then rightly act. The end state is graded.
+					for (const Body& b : g_cr.bodies) {
+						const std::string n = "body." + Id8(b.id) + ".";
+						void* const       actor = Fixture(b.id);
+						if (!actor) {
+							c.Check((n + "resolves").c_str(), false, "gone", Hex8(b.id));
+							continue;
+						}
+						const Snapshot now = Snap(actor, true);
+						c.Check((n + "inventory").c_str(), FormSummary(now, true) == FormSummary(b.snap, true), FormSummary(now, true), FormSummary(b.snap, true));
+						if (now.process) {
+							c.Check((n + "cache").c_str(), now.cache == b.snap.cache, Hex2(now.cache), Hex2(b.snap.cache));
+						} else {
+							c.Step("%scache not graded: no process now (cache %s before)", n.c_str(), Hex2(b.snap.cache).c_str());
+						}
+					}
+					c.EndByChecks(Num(g_cr.bodies.size()) + " bodies, away " + AwayCell());
+					return;
+				}
+			}
+		}
+
 	}
 
 	const TestDef kTests[] = {
@@ -1494,6 +2427,12 @@ namespace swl::selftest
 		{ "T08", "hidden.helmet", &T08, nullptr },
 		{ "T09", "death.no3d", &T09, nullptr },
 		{ "T10", "resurrect", &T10, nullptr },
+		{ "T11", "unconscious", &T11, nullptr },
+		{ "T12", "bleedout", &T12, nullptr },
+		{ "T13", "npc.take", &T13, nullptr },
+		{ "T14", "civilians", &T14, nullptr },
+		{ "T15", "save.load", &T15, nullptr },
+		{ "T16", "cell.return", &T16, nullptr },
 	};
 	const std::size_t kTestCount = std::size(kTests);
 }

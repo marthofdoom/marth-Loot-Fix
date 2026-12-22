@@ -8,6 +8,8 @@ namespace swl::strip
 {
 	// Main thread only (the clothes job in the frame seat S10), with no inventory lock held. Runs only at a death this mod saw (the clothes job, after S7);
 	// bodies that died before the mod was installed are not stripped. deathMask 0 does nothing. Returns the bits of
-	// what was removed (1 suit, 2 helmet, 4 pack). Idempotent: a second call finds nothing hidden and worn.
+	// what was removed (1 suit, 2 helmet, 4 pack). A hidden piece whose worn entry is a stack loses one copy and stays
+	// worn (owner ruling 2026-12-21, "delete one copy from the stack"); its bit is not in the result. Called once per
+	// death (the clothes job): a second call would find such a remaining copy hidden and worn and delete it as well.
 	std::uint32_t StripHidden(void* actor, std::uint32_t deathMask);
 }

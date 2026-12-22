@@ -59,6 +59,8 @@ namespace swl::selftest
 	// The TimeScale global (GLOB 0x3A) as the console GetGlobalValue reads it: form type 0x0A, float at +0x48. False
 	// when the form is missing or not a global.
 	bool          ReadTimescale(float& value);
+	// The game setting the engine writes into TimeScale on the ground (StTable.h kTimeScaleEsm): fCalendarTimeScaleGround.
+	float         TimescaleGround();
 
 	std::uint32_t LifeOf(const void* actor);
 	std::uint32_t CacheOf(void* actor);   // the cached mask, 0 without a process
@@ -117,7 +119,8 @@ namespace swl::selftest
 	// the list unchanged, every open ticket resolves as "placeatme made nothing". One spawn in flight at a time.
 	void          SpawnWatchStart();  // RUN start: the list as it is now is not ours
 	constexpr std::uint32_t kNoTicket = 0xFFFFFFFFu;  // SpawnIssue refused: an earlier spawn is still open
-	std::uint32_t SpawnIssue(std::uint32_t base);
+	// distance, direction: placeatme's own third and fourth arguments (0: none given). The soak's fight uses them.
+	std::uint32_t SpawnIssue(std::uint32_t base, std::uint32_t distance = 0, std::uint32_t direction = 0);
 	void          Sweep();
 	std::uint32_t OpenSpawns();       // tickets not resolved yet
 	// 1: the ticket's list holds exactly one handle, a dynamic actor (`id`). 0: not resolved yet. -1: `why`.
@@ -126,8 +129,19 @@ namespace swl::selftest
 	// The actor of a registry id, looked up again: in the registry, form type 0x4B, not the player. Else null.
 	void* Fixture(std::uint32_t id);
 
-	void Select(std::uint32_t id);  // prid <id>
-	void Kill(std::uint32_t id);    // prid <id>, kill
+	void Select(std::uint32_t id);  // prid <id> (the cleanup's last line, when a prid ran)
+	// One console line on a fixture, with the reference as the line's prefix: `<id>.<command>` (review F5, after run 4),
+	// one statement, so no other line can change the selection between a prid and its command. READ: the console's
+	// compiler has no "not a reference function" error (its reference errors are "Invalid reference syntax" and
+	// "Invalid reference '%s' (only object references ...)"); a prefix sets the calling reference, which every handler
+	// the run uses takes in r8 (0xC56F00 SetAV, 0xC1DD60 AddItem, 0xC3B320 EquipItem, 0xC3C070 UnequipItem, 0xC3BFF0
+	// UnequipAll, 0xC22190 resurrect, 0xC217B0 kill, 0xC3CAC0 SetUnconscious, 0xC7F770 ForceBleedout, 0xC28C50 Disable,
+	// 0xC43900 MarkForDelete), as with a prid. OBSERVED: `player.placeatme`, `player.removeitem`, `player.moveto`; the
+	// command table's byte at +0x20 of the entry (1 for SetAV, kill, resurrect, EquipItem, UnequipItem, Disable,
+	// MarkForDelete, RemoveItem; 0 for AddItem, UnequipAll, SetUnconscious, PlaceAtMe) does not stop a prefix, as
+	// `player.placeatme` (0) shows. INFERRED: a dynamic id (FFxxxxxx) resolves as a prefix like a persistent one.
+	void On(std::uint32_t id, const char* format, ...);
+	void Kill(std::uint32_t id);    // <id>.kill
 
 	// Items the run moved into the player's inventory; Finish takes them out again.
 	void NoteTaken(std::uint32_t form, std::uint32_t count);
@@ -149,8 +163,11 @@ namespace swl::selftest
 	// starts). AI stays on, so the scene keeps its load. On after the cleanup turned the run's toggles back.
 	void SoakTogglesOn();
 	void SoakTogglesOff();
+	// The soak's fight (13): detection on for the fight (`on` true turns tdetect back, so actors detect again), off after.
+	void SoakDetect(bool on);
 
 	std::uint32_t FixtureCount();
+	std::vector<std::uint32_t> FixtureIds();  // the registry, in spawn order (T15, T16: "every body")
 
 	// ---------------------------------------------------------------- record (Record.cpp)
 
@@ -179,6 +196,7 @@ namespace swl::selftest
 
 	// The strip tap (NoteStripRemoval): one note per removal call the strip made, in order. StripTapOf finds the
 	// first note since `mark` for {actor, form} and gives its out handle; false: the strip made no removal call for it.
+	void          StripTapReset();  // RUN start: empty, and room for every note of the run (NoteStripRemoval never allocates)
 	std::uint64_t StripTapMark();
 	bool          StripTapOf(std::uint64_t mark, std::uint32_t actor, std::uint32_t form, std::uint32_t& outHandle);
 
@@ -271,4 +289,26 @@ namespace swl::selftest
 		bool rechecked = false;  // VerifyAgain found the table unchanged after data load
 	};
 	extern RunFlags g_flags;
+
+	// ---------------------------------------------------------------- ST-C support (Runner.cpp)
+
+	const std::string& HomeCell();  // sHomeCell: T16 returns there with coc
+	const std::string& AwayCell();  // sAwayCell: T16 leaves there with coc
+	std::uint64_t      TickGapMs();  // wall time from the previous Tick to this one (a save load shows as a gap: no passes run)
+
+	// SFSE messages seen (OnGameMessage): PostSaveGame, PreLoadGame, PostLoadGame. Counted from the plugin's load.
+	struct GameMessages
+	{
+		std::uint64_t saves = 0;
+		std::uint64_t preLoads = 0;
+		std::uint64_t loads = 0;
+	};
+	GameMessages Messages();
+
+	// T15's save, `save lootfix_selftest` (never kept, review "never keep that save"): its files under
+	// Documents\My Games\Starfield\Saves are deleted after the load and again at Finish (a guard). Logs what it did.
+	inline constexpr char kRunSave[] = "lootfix_selftest";
+	void DeleteRunSave(const char* when);
+	bool RunSaveMade();  // T15 issued the save line
+	void NoteRunSave();
 }

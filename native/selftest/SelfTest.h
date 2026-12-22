@@ -52,4 +52,8 @@ namespace swl::selftest
 	// Actor::RemoveItem copies it out (0x19480E0); a reference dropped into the world would show here (plan 5, "no
 	// world reference"). Main thread (the clothes job in S10). Stores only: no log line, no engine call.
 	void NoteStripRemoval(std::uint32_t actorId, std::uint32_t formId, std::uint32_t outHandle);
+
+	// Main.cpp's SFSE message listener, for every message, before the mod's own handling: the self-test's save and load
+	// test (T15) counts PostSaveGame and PostLoadGame. Any thread: atomics only, no log line, no engine call.
+	void OnGameMessage(std::uint32_t type);
 }

@@ -29,6 +29,7 @@ namespace swl::selftest
 		kSt_PlayerHandle,        // u32: the player's reference handle
 		kSt_ConsoleQueued,       // u64: console line queue, lines published (0x591DC20; low 63 bits)
 		kSt_ConsoleDone,         // u64: console line queue, lines run to the end (0x591DC40; low 63 bits)
+		kSt_TimeScaleGround,     // float: the value of the game setting fCalendarTimeScaleGround (setting at 0x5EA64D8 + 8)
 		kStCount
 	};
 
@@ -50,6 +51,7 @@ namespace swl::selftest
 		kStRange_ConsoleDrain,        // the pass's 0x1885CB0 runs the console line queue (0x1EA3130 on *0x61E26B0)
 		kStRange_DisableTest,         // Disable: a reference with form flag 0x800 (+0x20) is already disabled
 		kStRange_GlobalValue,         // GetGlobalValue: a form of type 0x0A (TESGlobal) holds its float at +0x48
+		kStRange_CalendarTimeScale,   // the calendar writes TimeScale (GLOB 0x3A) +0x48 from fCalendarTimeScaleGround or Space
 		kStRangeCount
 	};
 
@@ -64,7 +66,13 @@ namespace swl::selftest
 	inline constexpr std::uint32_t kFormFlag_Disabled = 0x800;
 
 	// TESGlobal (form type 0x0A): its float value at +0x48 (READ 0xC32582 to 0xC3258B, the console GetGlobalValue).
-	// TimeScale is GLOB 0x3A (DATA, Starfield.esm: FLTV 20.0).
+	// TimeScale is GLOB 0x3A (DATA, Starfield.esm: FLTV 20.0). READ (after run 4, which read 15 and never saw 40): the
+	// engine itself writes it. 0x17DF210 (id 97898) stores fCalendarTimeScaleGround (0x5EA64E0; DATA GMST 0x495E 15.0;
+	// exe default 30, 0x8C724) or, when [rsi+8] is the space one (0x5E87008), fCalendarTimeScaleSpace (0x5EA6500; DATA
+	// GMST 0x859 5.0) into GLOB 0x3A +0x48 (0x17DF2BF to 0x17DF2F3, again 0x17DF72A to 0x17DF741). Callers: 0x17DEC70
+	// (from the coc handler's 0xC68FD9, 0xC7BEE1 and others) and 0x1A20380 (0x1A21D33) on the pass's 0x18842A0
+	// (0x1888660). So the 15 is the engine's ground value, and a `set timescale to` is overwritten when that runs.
+	inline constexpr float         kTimeScaleEsm = 20.0f;
 	inline constexpr std::uint8_t  kType_Global = 0x0A;
 	inline constexpr std::size_t   kGlobal_Value = 0x48;
 	inline constexpr std::uint32_t kGlobal_TimeScale = 0x3A;

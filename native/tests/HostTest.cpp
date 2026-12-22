@@ -166,6 +166,13 @@ static void TestSeats(const char* exePath, const char* libPath)
 				"removal by handle walks the list from index 0, each entry against the resolved one by 0x63F060 (0xB896C5, 0xB8974C, 0xB89F95)");
 			Check(bytesAt(0x63F07F, { 0x48, 0x8B, 0x02 }) && bytesAt(0x63F096, { 0x48, 0x39, 0x01 }) && bytesAt(0x63F0AB, { 0xA8, 0x20 }),
 				"0x63F060 compares the object first and of the entry flags only 0x20, not the worn bits (0x63F096, 0x63F0AB)");
+			// A stacked worn entry (owner ruling 2026-12-21): the strip's count of 1 is below the stack total, so the step
+			// skips the unequip (jb 0xB67196 at 0xB67152) and the entry stays worn; the handle path passes 0 as the walk's
+			// fourth argument (xor r9d, r9d at 0xB67AE3), so the walk does not split the stack into an unworn copy
+			// (cmp byte [rsp+0x148], 0 / je 0xB89FB2 at 0xB89768) and visits the entry itself (0xB89FB2 -> 0xB8F540).
+			Check(bytesAt(0xB67152, { 0x72, 0x42 }) && bytesAt(0xB67AE3, { 0x45, 0x33, 0xC9 }) &&
+			          bytesAt(0xB89768, { 0x80, 0xBC, 0x24, 0x48, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x3C, 0x08, 0x00, 0x00 }) && callsAt(0xB89FBD, 0xB8F540),
+				"a count below the stack total skips the unequip (0xB67152); the handle walk visits the named entry itself, unsplit (0xB67AE3, 0xB89768, 0xB89FBD)");
 			Check(bytesAt(0xB6710D, { 0xF6, 0x42, 0x20, 0x07 }) && bytesAt(0xB6714C, { 0x48, 0x8B, 0x07, 0x39, 0x48, 0x1C }) &&
 			          bytesAt(0xB6717A, { 0x4C, 0x8B, 0xC3 }),
 				"the per-entry step unequips a worn entry when the count covers its stack, passing the entry itself (0xB6710D, 0xB6714F, 0xB6717A)");
@@ -269,6 +276,13 @@ static void TestSeats(const char* exePath, const char* libPath)
 		          ripAt(0x18BEC4C, 2, 6) == ripAt(0x1898895, 2, 6),
 			"self-test: the kill tests [0x58D585E] and then GetCurrentThreadId() against the drain lock owner 0x5F43DC8 (same import as the startup store)");
 		Check(ripAt(0x1877799, 3, 7) == mainId, "self-test: the engine's getter 0x1877790 returns 0x5E71700");
+		// Soak timescale (review F7, after run 4): the setting registered at 0x8C720 as "fCalendarTimeScaleGround"
+		// (lea rdx at 0x8C72C) is the object at 0x5EA64D8 (lea rcx at 0x8C733); its value, +8, is the table's row and the
+		// float the calendar 0x17DF210 stores into TimeScale (vmovss xmm0, [0x5EA64E0] at 0x17DF2CE, again at 0x17DF739).
+		Check(ripAt(0x8C733, 3, 7) + 8 == stRva(selftest::kSt_TimeScaleGround) && ripAt(0x17DF2CE, 4, 8) == stRva(selftest::kSt_TimeScaleGround) &&
+		          ripAt(0x17DF739, 4, 8) == stRva(selftest::kSt_TimeScaleGround) && image[0x8C72C] == 0x48 && image[0x8C72D] == 0x8D &&
+		          ripAt(0x8C72C, 3, 7) + 25 <= imageSize && std::memcmp(image.data() + ripAt(0x8C72C, 3, 7), "fCalendarTimeScaleGround", 25) == 0,
+			"self-test: fCalendarTimeScaleGround's value (0x5EA64E0) is what the calendar 0x17DF210 writes into TimeScale (0x17DF2CE, 0x17DF739)");
 		Check(ripAt(0x18BD322, 3, 7) == drainOwner && direct(0x18BD32E, 0x22C8D10) && image[0x22C8DC7] == 0x89 && image[0x22C8DC8] == 0x2E &&
 		          ripAt(0x18BD3B7, 2, 10) == drainOwner,
 			"self-test: the drain 0x18BD310 write-locks 0x5F43DC8 (owner stored at 0x22C8DC7) and clears the owner at 0x18BD3B7");
@@ -754,11 +768,16 @@ static void TestLootSearch()
 		Check(FindStripEntry(alone.list, suit, nullptr, index, total) == StripEntry::Found && index == 1 && total == 1,
 			"strip entry: worn entry of 1, nothing of the object before it: that entry");
 		Inv two({ { suit, nullptr, { 2 }, 1, true } });
-		Check(FindStripEntry(two.list, suit, nullptr, index, total) == StripEntry::WornStack && total == 2,
-			"strip entry: worn entry holding 2: refused (removing one copy would not take it off)");
-		Inv twoStacks({ { suit, nullptr, { 1, 1 }, 2, true } });
-		Check(FindStripEntry(twoStacks.list, suit, nullptr, index, total) == StripEntry::WornStack && total == 2,
-			"strip entry: worn entry of two stacks of 1: refused");
+		index = 99;
+		Check(FindStripEntry(two.list, suit, nullptr, index, total) == StripEntry::Stacked && index == 0 && total == 2,
+			"strip entry: worn entry holding 2: stacked, that entry (one copy is deleted, the rest stays worn)");
+		Inv twoStacks({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1, 1 }, 2, true } });
+		index = 99;
+		Check(FindStripEntry(twoStacks.list, suit, nullptr, index, total) == StripEntry::Stacked && index == 1 && total == 2,
+			"strip entry: worn entry of two stacks of 1: stacked, that entry");
+		Inv stackBehind({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, true } });
+		Check(FindStripEntry(stackBehind.list, suit, nullptr, index, total) == StripEntry::EarlierCopy && index == 1 && total == 2,
+			"strip entry: a stacked worn entry behind a spare of the object: refused (the earlier entry wins)");
 		Inv spareBefore({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
 		Check(FindStripEntry(spareBefore.list, suit, nullptr, index, total) == StripEntry::EarlierCopy && index == 1,
 			"strip entry: an unworn spare of the pair before the worn entry, equal or not: refused (the walk would take an equal spare first)");

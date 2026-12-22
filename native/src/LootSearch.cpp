@@ -62,7 +62,7 @@ namespace swl
 			}
 			index = i;
 			total = StackTotal(entry);
-			return total != 1 ? StripEntry::WornStack : earlier ? StripEntry::EarlierCopy : StripEntry::Found;
+			return earlier ? StripEntry::EarlierCopy : total != 1 ? StripEntry::Stacked : StripEntry::Found;
 		}
 		return StripEntry::NotWorn;
 	}

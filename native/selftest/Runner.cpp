@@ -16,6 +16,9 @@
 #include <sstream>
 
 #include <Windows.h>
+#include <ShlObj.h>
+
+#include "PluginAPI.h"
 
 namespace swl::selftest
 {
@@ -25,7 +28,11 @@ namespace swl::selftest
 	{
 		using Clock = std::chrono::steady_clock;
 
-		constexpr std::uint64_t kWatchdogSeconds = 600;  // 10 minutes of real time for the whole run (6)
+		constexpr std::uint64_t kWatchdogSeconds = 600;
+
+		// The default soak scenes (13), about 240 s each: name|cell editor id|marker form id or empty|seconds[|fight].
+		constexpr char kDefaultScenes[] = "spaceport|NewAtlantisSpaceport|00004D83|240;shop|CityNewAtlantisStoreOutland||240;"
+		                                  "surface|LC017NASAExt01||240;fight|LC017NASAExt01||240|fight";  // 10 minutes of real time for the whole run (6)
 
 		// Data\SFSE\Plugins\marthLootFix.selftest.ini (2.1). Read only by the dev build.
 		struct Ini
@@ -44,9 +51,16 @@ namespace swl::selftest
 			std::string   soakCell = "NewAtlantisSpaceport";
 			std::string   soakMarker = "00004D83";
 			std::uint32_t soakSeconds = 1500;
+			// The scene list (13), name|cell|marker|seconds[|fight];... Set (the default), it replaces the three keys
+			// above; empty, they make one scene. Defaults, DATA (Starfield.esm): the spaceport as above; the shop
+			// CityNewAtlantisStoreOutland (interior CELL 0x25C679, 1 ACHR); the Earth surface LC017NASAExt01 (exterior CELL
+			// 0x25E10E of WRLD lc017world 0x25E111, no ACHR in any of its cells: the NASA site on Earth, no settlement);
+			// a fight in the same place. No space scene: the profile starts with coc QASmoke and has no ship placed in
+			// orbit, and no console route that puts the player's ship in orbit was found reliable (not verified in the exe).
+			std::string scenes = kDefaultScenes;
 			// Soak timescale probe: does a periodic hitch follow game time? At timescaleAt seconds into the soak the
 			// TimeScale global goes to timescale for timescaleFor seconds, then back. timescaleAt 0: off.
-			std::uint32_t timescaleAt = 240;
+			std::uint32_t timescaleAt = 0;  // off by default since the scene list (owner's performance recording)
 			std::uint32_t timescaleFor = 240;
 			float         timescale = 40.0f;
 		};
@@ -58,7 +72,9 @@ namespace swl::selftest
 			Running,
 			Cleaning,  // Finish: CleanupStep once per frame
 			Travel,    // soak: coc, then the marker
-			Soak,      // soak: waiting in the scene
+			Settle,    // soak: settle in the scene (a fight spawns its pirates)
+			Scene,     // soak: the scene's seconds
+			FightCleanup,  // soak: a fight's pirates removed
 			Done,      // once per game process
 		};
 
@@ -78,16 +94,37 @@ namespace swl::selftest
 
 		// Soak (13).
 		constexpr std::uint64_t kTravelSeconds = 180;  // coc and moveto, loading screens included
+		constexpr std::uint64_t kSettleSeconds = 5;    // in the scene before SCENE begin
+		constexpr std::uint32_t kFightPirates = 3;
+		constexpr std::uint32_t kFightBase = 0x0005432B;  // LvlCrimsonFleet_Officer, as the tests
+		// placeatme's third argument (PlaceAtMe takes 4: object, count, distance, direction; 0xC1496 table entry).
+		// INFERRED: game units of about 1.43 cm, so 1000 is about 14 m in front of the player.
+		constexpr std::uint32_t kFightDistance = 1000;
+		constexpr std::uint64_t kFightSpawnFrames = 300;
+		struct Scene
+		{
+			std::string   name, cell, marker;
+			std::uint32_t seconds = 0;
+			bool          fight = false;
+		};
 		constexpr std::uint32_t kArriveFrames = 300;   // in the world, frames in a row, after a travel line
 		constexpr std::uint64_t kArriveSeconds = 5;    // and at least this long
 		struct SoakState
 		{
+			std::vector<Scene> scenes;
+			std::size_t       index = 0;
+			std::uint32_t     scenesDone = 0;
+			bool              arrived = false;  // the travel of the current scene's cell arrived
+			Clock::time_point settleStart, sceneStart;
+			std::uint64_t     sceneFrame = 0;
+			std::uint32_t     fightStep = 0, ticket = 0, fightLeft = 0;
+			std::uint64_t     ticketFrame = 0;
 			std::uint32_t     step = 0;  // Travel: 0 coc, 1 marker
 			std::uint32_t     fromCell = 0;
 			std::uint32_t     inRow = 0;
 			std::uint32_t     marker = 0;
 			Clock::time_point stepStart;
-			Clock::time_point start;  // arrival: the soak's seconds count from here
+			Clock::time_point start;  // the first SCENE begin: SOAK minute lines count from here
 			std::uint64_t     startFrame = 0;
 			std::uint64_t     minuteFrame = 0;
 			std::uint32_t     minutes = 0;
@@ -95,6 +132,7 @@ namespace swl::selftest
 			std::uint32_t     ts = 0;
 			float             tsOld = 20.0f;
 			float             tsWant = 20.0f;
+			float             gsOld = 15.0f;   // fCalendarTimeScaleGround before the probe
 			std::uint64_t     tsFrame = 0;  // frame the last timescale line was issued
 			Clock::time_point tsSince;      // the change took effect (2)
 		};
@@ -121,6 +159,13 @@ namespace swl::selftest
 		const FrameGate*  g_gate = nullptr;   // the seat's gate, set by Tick
 		std::uint32_t     g_lastEngineFrame = 0;
 		bool              g_haveEngineFrame = false;
+		Clock::time_point g_lastTick;
+		bool              g_haveTick = false;
+		std::uint64_t     g_gapMs = 0;
+		bool              g_saveMade = false;
+
+		// OnGameMessage (any thread): SFSE's save and load messages.
+		std::atomic<std::uint64_t> g_saves{ 0 }, g_preLoads{ 0 }, g_loads{ 0 };
 
 		void NoteOtherThread(std::uint32_t id)
 		{
@@ -215,6 +260,8 @@ namespace swl::selftest
 							ini.tests.push_back(id);
 						}
 					}
+				} else if (key == "ssoakscenes") {
+					ini.scenes = value;  // empty: the three keys below make one scene
 				} else if (key == "ssoakcell") {
 					ini.soakCell = value;  // empty: no soak
 				} else if (key == "ssoakmarker") {
@@ -300,7 +347,41 @@ namespace swl::selftest
 			return text;
 		}
 
-		bool SoakAsked() { return !g_ini.soakCell.empty() && g_ini.soakSeconds > 0; }
+		// The scene list of the INI (13): sSoakScenes, else one scene from sSoakCell, sSoakMarker, iSoakSeconds.
+		std::vector<Scene> ParseScenes(bool log)
+		{
+			std::vector<Scene> out;
+			if (g_ini.scenes.empty()) {
+				if (!g_ini.soakCell.empty() && g_ini.soakSeconds > 0) {
+					out.push_back({ "soak", g_ini.soakCell, g_ini.soakMarker, g_ini.soakSeconds, false });
+				}
+				return out;
+			}
+			std::stringstream list(g_ini.scenes);
+			std::string       entry;
+			while (std::getline(list, entry, ';')) {
+				if ((entry = Trim(entry)).empty()) {
+					continue;
+				}
+				std::vector<std::string> f;
+				std::stringstream        fields(entry);
+				std::string              x;
+				while (std::getline(fields, x, '|')) {
+					f.push_back(Trim(x));
+				}
+				const unsigned long seconds = f.size() >= 4 ? std::strtoul(f[3].c_str(), nullptr, 10) : 0;
+				if (f.size() < 4 || f.size() > 5 || f[0].empty() || f[1].empty() || seconds == 0 || seconds > 86400 || (f.size() == 5 && Lower(f[4]) != "fight")) {
+					if (log) {
+						Out("ini: sSoakScenes entry \"%s\" is not name|cell|marker|seconds[|fight]: skipped", entry.c_str());
+					}
+					continue;
+				}
+				out.push_back({ f[0], f[1], f[2], static_cast<std::uint32_t>(seconds), f.size() == 5 });
+			}
+			return out;
+		}
+
+		bool SoakAsked() { return !ParseScenes(false).empty(); }
 
 		// A form id of 1 to 8 hex digits, else 0.
 		std::uint32_t ParseFormId(const std::string& text)
@@ -337,8 +418,12 @@ namespace swl::selftest
 			for (std::size_t i = g_index; i < g_plan.size(); ++i) {
 				AddRow(g_plan[i]->id, g_plan[i]->name, Result::Invalid, restReason);
 			}
+			if (g_saveMade) {
+				DeleteRunSave("finish");  // a guard: T15 deletes it after its load
+			}
 			for (const std::string& id : g_notBuilt) {
-				AddRow(id.c_str(), "(later stage)", Result::Skip, "not built yet (ST-B has T00 to T10)");
+				AddRow(id.c_str(), "(not built)", Result::Skip, id == "T17" ? "not built: the sell price was dropped from v1" :
+				                                                   id == "T18" ? "not built: needs the ST-D probe" : "not built (ST-C has T00 to T16)");
 			}
 			g_index = g_plan.size();
 			g_runMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_start).count());
@@ -367,7 +452,8 @@ namespace swl::selftest
 			} else {
 				Out("RUN end cleanup=ok");
 			}
-			if (!SoakAsked()) {
+			g_soak.scenes = ParseScenes(false);
+			if (g_soak.scenes.empty()) {
 				g_state = State::Done;
 				return;
 			}
@@ -390,11 +476,24 @@ namespace swl::selftest
 
 		constexpr std::uint64_t kTimescaleWait = 300;  // frames the set line's effect is waited for
 
-		void TimescaleIssue(float to)
+		// Both the game setting and the global (StTable.h kTimeScaleEsm, after run 4): the engine writes
+		// fCalendarTimeScaleGround into TimeScale (0x17DF210), so a `set timescale to` alone is overwritten when that
+		// runs. `ground`: the setting's value to set with it.
+		void TimescaleIssue(float to, float ground)
 		{
 			g_soak.tsWant = to;
 			g_soak.tsFrame = g_frame;
+			Console("setgs fCalendarTimeScaleGround %g", static_cast<double>(ground));
 			Console("set timescale to %g", static_cast<double>(to));
+		}
+
+		std::string TimescaleNow()
+		{
+			float      now = 0.0f;
+			const bool read = ReadTimescale(now);
+			char       text[96];
+			std::snprintf(text, sizeof(text), "global=%s ground=%g", read ? std::to_string(now).c_str() : "unresolved", static_cast<double>(TimescaleGround()));
+			return text;
 		}
 
 		// One frame of the timescale probe (states in SoakState::ts). `ending`: the soak is over; restore first.
@@ -413,7 +512,8 @@ namespace swl::selftest
 					k.tsOld = 20.0f;
 					Out("SOAK timescale: the TimeScale global (0000003A) did not resolve: 20 assumed as the old value");
 				}
-				TimescaleIssue(g_ini.timescale);
+				k.gsOld = TimescaleGround();
+				TimescaleIssue(g_ini.timescale, g_ini.timescale);
 				k.ts = 1;
 				return true;
 			}
@@ -426,13 +526,13 @@ namespace swl::selftest
 					return true;
 				}
 				const float from = k.ts == 1 ? k.tsOld : g_ini.timescale;
-				Out("SOAK timescale %g->%g wall=%s%s", static_cast<double>(from), static_cast<double>(k.tsWant), WallMs().c_str(),
+				Out("SOAK timescale %g->%g wall=%s %s%s", static_cast<double>(from), static_cast<double>(k.tsWant), WallMs().c_str(), TimescaleNow().c_str(),
 					took ? "" : read ? " (effect not seen after 300 frames: the global reads differently)" : " (effect not seen: the global does not resolve)");
 				if (k.ts == 1) {
 					k.ts = 2;
 					k.tsSince = Clock::now();
 					if (ending) {
-						TimescaleIssue(k.tsOld);
+						TimescaleIssue(k.tsOld, k.gsOld);
 						k.ts = 3;
 					}
 				} else {
@@ -441,7 +541,7 @@ namespace swl::selftest
 				return k.ts != 4 && ending;
 			}
 			if (k.ts == 2 && (ending || SecondsSince(k.tsSince) >= g_ini.timescaleFor)) {
-				TimescaleIssue(k.tsOld);
+				TimescaleIssue(k.tsOld, k.gsOld);
 				k.ts = 3;
 				return true;
 			}
@@ -451,51 +551,110 @@ namespace swl::selftest
 		void EndSoak(const char* reason)
 		{
 			if (g_soak.ts == 1 || g_soak.ts == 2 || g_soak.ts == 3) {
-				// Not reached by the paths built (SoakStep restores first; the travel never changes it): a guard.
+				// A guard (SceneStep restores first; travel never changes it): fCalendarTimeScaleGround and the global back.
+				Console("setgs fCalendarTimeScaleGround %g", static_cast<double>(g_soak.gsOld));
 				Console("set timescale to %g", static_cast<double>(g_soak.tsOld));
 				Out("SOAK timescale ->%g wall=%s (restored at the soak's end, effect not waited for)", static_cast<double>(g_soak.tsOld), WallMs().c_str());
 				g_soak.ts = 4;
 			}
-			SoakTogglesOff();
+			if (g_soak.fightLeft) {
+				// A fight's pirates were not all removed: tgm stays on, so they cannot kill the player.
+				Out("RUN soak end: %u fight actors left: tgm stays ON (tdetect too)", g_soak.fightLeft);
+			} else {
+				SoakTogglesOff();
+			}
 			const std::uint64_t ms = g_soak.startFrame ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_soak.start).count()) : 0;
 			const std::uint64_t frames = g_soak.startFrame ? g_frame - g_soak.startFrame : 0;
-			Out("RUN soak end reason=%s seconds=%llu frames=%llu fps=%.1f cell=%08X wall=%s", reason, static_cast<unsigned long long>(ms / 1000),
-				static_cast<unsigned long long>(frames), Fps(frames, ms), CellIdOf(Player()), Wall().c_str());
+			Out("RUN soak end reason=%s scenes=%u/%zu seconds=%llu frames=%llu fps=%.1f cell=%08X wall=%s", reason, g_soak.scenesDone, g_soak.scenes.size(),
+				static_cast<unsigned long long>(ms / 1000), static_cast<unsigned long long>(frames), Fps(frames, ms), CellIdOf(Player()), Wall().c_str());
 			g_state = State::Done;
+		}
+
+		// The next scene, or the soak's end. A scene in the cell the player is already in (same editor id as the scene
+		// before, no marker) needs no travel.
+		void StartScene(std::size_t i)
+		{
+			g_soak.index = i;
+			if (i >= g_soak.scenes.size()) {
+				EndSoak("done");
+				return;
+			}
+			const Scene& s = g_soak.scenes[i];
+			g_soak.marker = ParseFormId(s.marker);
+			g_soak.fromCell = CellIdOf(Player());
+			g_soak.stepStart = Clock::now();
+			g_soak.inRow = 0;
+			g_soak.step = 0;
+			if (!s.marker.empty() && !g_soak.marker) {
+				Out("SCENE %s: marker %s is not a form id (1 to 8 hex digits): no moveto", s.name.c_str(), s.marker.c_str());
+			}
+			const bool here = i > 0 && Lower(g_soak.scenes[i - 1].cell) == Lower(s.cell) && !g_soak.marker && g_soak.arrived;
+			Out("SCENE travel %s cell=%s marker=%s seconds=%u%s%s wall=%s", s.name.c_str(), s.cell.c_str(), g_soak.marker ? Hex8(g_soak.marker).c_str() : "none",
+				s.seconds, s.fight ? " fight" : "", here ? " (already there)" : "", WallMs().c_str());
+			if (here) {
+				g_soak.settleStart = Clock::now();
+				g_soak.fightStep = 0;
+				g_state = State::Settle;
+				return;
+			}
+			g_soak.arrived = false;
+			Console("coc %s", s.cell.c_str());
+			g_state = State::Travel;
 		}
 
 		void BeginSoak()
 		{
+			const std::vector<Scene> scenes = g_soak.scenes;
 			g_soak = SoakState{};
-			g_soak.marker = ParseFormId(g_ini.soakMarker);
-			g_soak.fromCell = CellIdOf(Player());
-			g_soak.stepStart = Clock::now();
-			Out("RUN soak start cell=%s marker=%s seconds=%u from.cell=%08X wall=%s (tgm and tdetect on, AI on, no input)", g_ini.soakCell.c_str(),
-				g_soak.marker ? Hex8(g_soak.marker).c_str() : "none", g_ini.soakSeconds, g_soak.fromCell, Wall().c_str());
-			if (!g_ini.soakMarker.empty() && !g_soak.marker) {
-				Out("soak: sSoakMarker=%s is not a form id (1 to 8 hex digits): no moveto", g_ini.soakMarker.c_str());
+			g_soak.scenes = scenes;
+			std::uint64_t seconds = 0;
+			for (const Scene& s : g_soak.scenes) {
+				seconds += s.seconds;
 			}
+			Out("RUN soak start scenes=%zu seconds=%llu from.cell=%08X wall=%s (tgm and tdetect on, AI on, no input)", g_soak.scenes.size(),
+				static_cast<unsigned long long>(seconds), CellIdOf(Player()), Wall().c_str());
 			SoakTogglesOn();
-			Console("coc %s", g_ini.soakCell.c_str());
-			g_state = State::Travel;
+			StartScene(0);
 		}
 
-		// One frame of the travel: coc until the player is in the world in another cell, then the marker.
+		// SOAK minute lines over the whole soak, from the first scene's begin on (travel and settle included).
+		void MinuteStep()
+		{
+			if (!g_soak.startFrame) {
+				return;
+			}
+			const std::uint64_t seconds = SecondsSince(g_soak.start);
+			if (seconds < static_cast<std::uint64_t>(g_soak.minutes + 1) * 60) {
+				return;
+			}
+			++g_soak.minutes;
+			const std::uint64_t frames = g_frame - g_soak.minuteFrame;
+			g_soak.minuteFrame = g_frame;
+			const char* scene = g_soak.index < g_soak.scenes.size() ? g_soak.scenes[g_soak.index].name.c_str() : "none";
+			Out("SOAK minute=%u seconds=%llu frames=%llu fps=%.1f total.frames=%llu cell=%08X in.world=%d scene=%s%s", g_soak.minutes,
+				static_cast<unsigned long long>(seconds), static_cast<unsigned long long>(frames), static_cast<double>(frames) / 60.0,
+				static_cast<unsigned long long>(g_frame - g_soak.startFrame), CellIdOf(Player()), PlayerInWorld(), scene,
+				g_state == State::Scene ? "" : " (between scenes)");
+		}
+
+		// One frame of a scene's travel: coc until the player is in the world in another cell, then the marker. A travel
+		// that does not arrive in kTravelSeconds skips the scene.
 		void TravelStep()
 		{
-			const bool settled = ConsolePending() == 0 && PlayerInWorld() && (g_soak.step != 0 || CellIdOf(Player()) != g_soak.fromCell);
+			const Scene& s = g_soak.scenes[g_soak.index];
+			const bool   settled = ConsolePending() == 0 && PlayerInWorld() && (g_soak.step != 0 || CellIdOf(Player()) != g_soak.fromCell);
 			g_soak.inRow = settled ? g_soak.inRow + 1 : 0;
 			if (g_soak.inRow < kArriveFrames || SecondsSince(g_soak.stepStart) < kArriveSeconds) {
 				if (SecondsSince(g_soak.stepStart) >= kTravelSeconds) {
-					Out("soak: %s did not arrive in %llu s (cell %08X, %llu console lines queued)", g_soak.step == 0 ? "coc" : "moveto",
-						static_cast<unsigned long long>(kTravelSeconds), CellIdOf(Player()), static_cast<unsigned long long>(ConsolePending()));
-					EndSoak("travel.timeout");
+					Out("SCENE skip %s reason=travel.timeout (%s did not arrive in %llu s, cell %08X, %llu console lines queued) wall=%s", s.name.c_str(),
+						g_soak.step == 0 ? "coc" : "moveto", static_cast<unsigned long long>(kTravelSeconds), CellIdOf(Player()),
+						static_cast<unsigned long long>(ConsolePending()), WallMs().c_str());
+					StartScene(g_soak.index + 1);
 				}
 				return;
 			}
 			if (g_soak.step == 0) {
-				Out("soak: coc %s arrived: cell %08X after %llu s", g_ini.soakCell.c_str(), CellIdOf(Player()),
-					static_cast<unsigned long long>(SecondsSince(g_soak.stepStart)));
+				Out("soak: coc %s arrived: cell %08X after %llu s", s.cell.c_str(), CellIdOf(Player()), static_cast<unsigned long long>(SecondsSince(g_soak.stepStart)));
 				if (g_soak.marker) {
 					g_soak.step = 1;
 					g_soak.inRow = 0;
@@ -507,33 +666,103 @@ namespace swl::selftest
 				Out("soak: moveto %08X arrived: cell %08X after %llu s", g_soak.marker, CellIdOf(Player()),
 					static_cast<unsigned long long>(SecondsSince(g_soak.stepStart)));
 			}
-			g_soak.start = Clock::now();
-			g_soak.startFrame = g_frame;
-			g_soak.minuteFrame = g_frame;
-			Out("SOAK begin seconds=%u cell=%08X wall=%s", g_ini.soakSeconds, CellIdOf(Player()), Wall().c_str());
-			g_state = State::Soak;
+			g_soak.arrived = true;
+			g_soak.settleStart = Clock::now();
+			g_soak.fightStep = 0;
+			g_state = State::Settle;
 		}
 
-		void SoakStep()
+		// Settle kSettleSeconds in the scene; a fight scene then spawns its pirates (one spawn in flight, each through a
+		// ticket, so Sweep registers them and the fight's cleanup removes them) and turns detection back on. Then SCENE begin.
+		void SettleStep()
 		{
-			const std::uint64_t seconds = SecondsSince(g_soak.start);
-			if (seconds >= static_cast<std::uint64_t>(g_soak.minutes + 1) * 60) {
-				++g_soak.minutes;
-				const std::uint64_t frames = g_frame - g_soak.minuteFrame;
-				g_soak.minuteFrame = g_frame;
-				Out("SOAK minute=%u seconds=%llu frames=%llu fps=%.1f total.frames=%llu cell=%08X in.world=%d", g_soak.minutes,
-					static_cast<unsigned long long>(seconds), static_cast<unsigned long long>(frames), static_cast<double>(frames) / 60.0,
-					static_cast<unsigned long long>(g_frame - g_soak.startFrame), CellIdOf(Player()), PlayerInWorld());
-			}
-			const bool ending = seconds >= g_ini.soakSeconds;
-			// Every exit of the soak puts the timescale back first (EndSoak itself only runs once that is done; the
-			// travel never changes it).
-			if (TimescaleStep(seconds, ending)) {
+			const Scene& s = g_soak.scenes[g_soak.index];
+			if (SecondsSince(g_soak.settleStart) < kSettleSeconds) {
 				return;
 			}
-			if (ending) {
-				EndSoak("done");
+			if (s.fight && g_soak.fightStep < kFightPirates * 2) {
+				if (g_soak.fightStep % 2 == 0) {
+					g_soak.ticket = SpawnIssue(kFightBase, kFightDistance, 0);
+					if (g_soak.ticket == kNoTicket) {
+						return;  // an earlier spawn is still open: next frame
+					}
+					g_soak.ticketFrame = g_frame;
+					++g_soak.fightStep;
+					return;
+				}
+				std::uint32_t id = 0;
+				std::string   why;
+				const int     r = SpawnResult(g_soak.ticket, id, why);
+				if (r == 0 && g_frame - g_soak.ticketFrame < kFightSpawnFrames) {
+					return;
+				}
+				Out("SCENE %s: pirate %u %s", s.name.c_str(), g_soak.fightStep / 2 + 1, r > 0 ? ("spawned " + Hex8(id)).c_str() : (r < 0 ? why.c_str() : "not made in time"));
+				++g_soak.fightStep;
+				if (g_soak.fightStep == kFightPirates * 2) {
+					SoakDetect(true);  // detection on: the pirates see the player (tgm on) and fight
+				}
+				return;
 			}
+			if (!g_soak.startFrame) {
+				g_soak.start = Clock::now();
+				g_soak.startFrame = g_frame;
+				g_soak.minuteFrame = g_frame;
+				Out("SOAK begin scenes=%zu cell=%08X wall=%s", g_soak.scenes.size(), CellIdOf(Player()), Wall().c_str());
+			}
+			// Review F7: run 4 read 15 here, not 20. The engine writes fCalendarTimeScaleGround (Starfield.esm: 15) or
+			// fCalendarTimeScaleSpace (5) into TimeScale (0x17DF210, StTable.h); 20 is only the ESM's value of the global.
+			if (float now = 0.0f; !ReadTimescale(now) || now != kTimeScaleEsm) {
+				Out("SOAK warning: the timescale at %s's start is not the Starfield.esm default %g (GLOB 0000003A): %s; the engine writes "
+				    "fCalendarTimeScaleGround on the ground and fCalendarTimeScaleSpace in space into it (0x17DF2BF)",
+					s.name.c_str(), static_cast<double>(kTimeScaleEsm), TimescaleNow().c_str());
+			}
+			g_soak.sceneStart = Clock::now();
+			g_soak.sceneFrame = g_frame;
+			Out("SCENE begin %s cell=%08X fixtures=%u wall=%s", s.name.c_str(), CellIdOf(Player()), FixtureCount(), WallMs().c_str());
+			g_state = State::Scene;
+		}
+
+		void SceneStep()
+		{
+			const Scene&        s = g_soak.scenes[g_soak.index];
+			const std::uint64_t seconds = SecondsSince(g_soak.sceneStart);
+			const bool          ending = seconds >= s.seconds;
+			// The timescale probe counts from the soak's begin; a scene's end puts it back first.
+			if (TimescaleStep(SecondsSince(g_soak.start), ending)) {
+				return;
+			}
+			if (!ending) {
+				return;
+			}
+			const std::uint64_t frames = g_frame - g_soak.sceneFrame;
+			const std::uint64_t ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_soak.sceneStart).count());
+			Out("SCENE end %s seconds=%llu frames=%llu fps=%.1f cell=%08X wall=%s", s.name.c_str(), static_cast<unsigned long long>(seconds),
+				static_cast<unsigned long long>(frames), Fps(frames, ms), CellIdOf(Player()), WallMs().c_str());
+			++g_soak.scenesDone;
+			if (s.fight) {
+				SoakDetect(false);  // nobody detects anyone again while the pirates are removed
+				CleanupBegin();
+				g_state = State::FightCleanup;
+				return;
+			}
+			StartScene(g_soak.index + 1);
+		}
+
+		// After a fight: its pirates removed as the run's fixtures are (CleanupStep); tgm stays on until then and, when
+		// any is left, for the rest of the game (the soak ends there).
+		void FightCleanupStep()
+		{
+			std::uint32_t left = 0;
+			if (!CleanupStep(left)) {
+				return;
+			}
+			Out("SCENE %s cleanup=%s wall=%s", g_soak.scenes[g_soak.index].name.c_str(), left ? ("left " + Num(left) + " actors").c_str() : "ok", WallMs().c_str());
+			if (left) {
+				g_soak.fightLeft = left;
+				EndSoak("fight.cleanup.left");
+				return;
+			}
+			StartScene(g_soak.index + 1);
 		}
 
 		void Start()
@@ -548,6 +777,7 @@ namespace swl::selftest
 			g_index = 0;
 			g_worldSet = false;
 			SpawnWatchStart();
+			StripTapReset();  // review F6
 			Out("RUN start build=%s tests=%zu home=%s away=%s probe=0 (DEV BUILD — never ship)", LOOTFIX_VERSION_TEXT, g_plan.size() + g_notBuilt.size(), g_ini.home.c_str(),
 				g_ini.away.c_str());
 			Out("this run spawns and kills actors next to the player and toggles tgm, tcai and tdetect: a test profile only, never a played save");
@@ -555,8 +785,10 @@ namespace swl::selftest
 				EngineMainThread());
 			Out("console lines are queued and run later in the same pass (0x1886327, after this seat): every effect is read at a later frame");
 			if (SoakAsked()) {
-				Out("after the tests: soak cell=%s marker=%s seconds=%u", g_ini.soakCell.c_str(), g_ini.soakMarker.empty() ? "none" : g_ini.soakMarker.c_str(),
-					g_ini.soakSeconds);
+				for (const Scene& x : ParseScenes(false)) {
+					Out("after the tests: soak scene %s cell=%s marker=%s seconds=%u%s", x.name.c_str(), x.cell.c_str(), x.marker.empty() ? "none" : x.marker.c_str(),
+						x.seconds, x.fight ? " fight" : "");
+				}
 			}
 			FactFrameSeat();
 			Begin();
@@ -636,9 +868,11 @@ namespace swl::selftest
 			tests += (tests.empty() ? "" : ",") + id;
 		}
 		Out("ini: bRun=%d iStartFrames=%u sHomeCell=%s sAwayCell=%s sTests=%s bProbeProcessFree=%d sSoakCell=%s sSoakMarker=%s iSoakSeconds=%u "
-		    "iSoakTimescaleAt=%u iSoakTimescaleFor=%u fSoakTimescale=%g",
+		    "iSoakTimescaleAt=%u iSoakTimescaleFor=%u fSoakTimescale=%g sSoakScenes=%s",
 			g_ini.run, g_ini.startFrames, g_ini.home.c_str(), g_ini.away.c_str(), tests.empty() ? "(all)" : tests.c_str(), g_ini.probe,
-			g_ini.soakCell.c_str(), g_ini.soakMarker.c_str(), g_ini.soakSeconds, g_ini.timescaleAt, g_ini.timescaleFor, static_cast<double>(g_ini.timescale));
+			g_ini.soakCell.c_str(), g_ini.soakMarker.c_str(), g_ini.soakSeconds, g_ini.timescaleAt, g_ini.timescaleFor, static_cast<double>(g_ini.timescale),
+			g_ini.scenes.empty() ? "(empty: sSoakCell)" : g_ini.scenes.c_str());
+		ParseScenes(true);
 		if (g_ini.probe) {
 			Out("ini: bProbeProcessFree=1 is ignored: the ST-D probe is not built yet");
 		}
@@ -706,6 +940,56 @@ namespace swl::selftest
 
 	void InSeatOriginal(bool inside) { g_inSeat.store(inside, std::memory_order_relaxed); }
 
+	void OnGameMessage(std::uint32_t type)
+	{
+		switch (type) {
+		case SFSEMessagingInterface::kMessage_PostSaveGame: g_saves.fetch_add(1, std::memory_order_relaxed); break;
+		case SFSEMessagingInterface::kMessage_PreLoadGame: g_preLoads.fetch_add(1, std::memory_order_relaxed); break;
+		case SFSEMessagingInterface::kMessage_PostLoadGame: g_loads.fetch_add(1, std::memory_order_relaxed); break;
+		default: break;
+		}
+	}
+
+	GameMessages Messages()
+	{
+		GameMessages m;
+		m.saves = g_saves.load(std::memory_order_relaxed);
+		m.preLoads = g_preLoads.load(std::memory_order_relaxed);
+		m.loads = g_loads.load(std::memory_order_relaxed);
+		return m;
+	}
+
+	const std::string& HomeCell() { return g_ini.home; }
+	const std::string& AwayCell() { return g_ini.away; }
+	std::uint64_t      TickGapMs() { return g_gapMs; }
+	bool               RunSaveMade() { return g_saveMade; }
+	void               NoteRunSave() { g_saveMade = true; }
+
+	void DeleteRunSave(const char* when)
+	{
+		PWSTR documents = nullptr;
+		if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, &documents))) {
+			Out("save %s (%s): the Documents folder did not resolve; delete %s.sfs by hand", kRunSave, when, kRunSave);
+			return;
+		}
+		const std::wstring folder = std::wstring(documents) + L"\\My Games\\Starfield\\Saves\\";
+		CoTaskMemFree(documents);
+		const std::wstring base(kRunSave, kRunSave + sizeof(kRunSave) - 1);
+		std::uint32_t      deleted = 0;
+		for (const wchar_t* ext : { L".sfs", L".sfse" }) {
+			const std::wstring path = folder + base + ext;
+			if (DeleteFileW(path.c_str())) {
+				++deleted;
+				Out("save %s (%s): deleted %ls", kRunSave, when, path.c_str());
+			} else if (const DWORD error = GetLastError(); error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+				Out("save %s (%s): %ls not deleted (error %lu): delete it by hand", kRunSave, when, path.c_str(), static_cast<unsigned long>(error));
+			}
+		}
+		if (deleted == 0) {
+			Out("save %s (%s): no file of it under %ls", kRunSave, when, folder.c_str());
+		}
+	}
+
 	void Tick(const FrameGate& gate)
 	{
 		g_gate = &gate;
@@ -723,6 +1007,12 @@ namespace swl::selftest
 		g_haveEngineFrame = true;
 		g_lastEngineFrame = engineFrame;
 		++g_frame;
+		{
+			const Clock::time_point now = Clock::now();
+			g_gapMs = g_haveTick ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastTick).count()) : 0;
+			g_lastTick = now;
+			g_haveTick = true;
+		}
 		switch (g_state) {
 		case State::Armed:
 			g_inWorld = PlayerInWorld() ? g_inWorld + 1 : 0;
@@ -740,11 +1030,22 @@ namespace swl::selftest
 			}
 		case State::Travel:
 			Sweep();
+			MinuteStep();
 			TravelStep();
 			return;
-		case State::Soak:
+		case State::Settle:
 			Sweep();
-			SoakStep();
+			MinuteStep();
+			SettleStep();
+			return;
+		case State::Scene:
+			Sweep();
+			MinuteStep();
+			SceneStep();
+			return;
+		case State::FightCleanup:
+			MinuteStep();
+			FightCleanupStep();  // Sweep runs inside CleanupStep
 			return;
 		default:
 			break;

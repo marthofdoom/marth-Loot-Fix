@@ -93,8 +93,8 @@ namespace swl::strip
 
 		// Under the lock: the stack handle of the piece's own entry, referenced (0x63CF10, as the per-entry removal step
 		// makes it under the list's lock, 0xB8F598). Nothing is unequipped first, so that entry is the one of the pair
-		// still worn (FindStripEntry); it is named only when it holds exactly one copy and no entry of the same object is
-		// before it.
+		// still worn (FindStripEntry); it is named only when no entry of the same object is before it (Found: one copy,
+		// Stacked: more than one).
 		//
 		// Why a handle (READ): without one, TESObjectREFR::RemoveItem matches entries by {object, instance} when the
 		// request names an instance (0xB7C5E4 -> 0xB89FD0) and by object alone when it does not (0xB7C642 -> 0xB8A8C0,
@@ -105,7 +105,11 @@ namespace swl::strip
 		// equal spare would be taken first: refused (EarlierCopy). With none, the first equal entry is the worn one
 		// itself; the per-entry step (0xB67100) unequips it because the count covers its whole stack (worn test 0xB6710D,
 		// count 0xB6714F, Unequip 0x19A2780 at 0xB67191: manager, actor, the entry, null, 0, 0, 1, 0, null) and goes on removing
-		// that same entry pointer (0xB6720C, 0xB6721E). The body's mask and 3D follow the engine's own unequip.
+		// that same entry pointer (0xB6720C, 0xB6721E). The body's mask and 3D follow the engine's own unequip. A stacked
+		// worn entry (owner ruling 2026-12-21): the count of 1 is below its total, so the step skips the unequip (jb at
+		// 0xB67152; the handle path passes 0 as the walk's fourth argument, 0xB67AE3, so the walk visits the entry itself,
+		// 0xB89768 -> 0xB89FB2), takes one copy (the take lowers the count, 0xB673A5) and stops (0xB67352); the entry
+		// stays worn with the rest, the mask and 3D are not touched.
 		// `carried`: the object's total over all its entries, read under the same lock.
 		StripEntry MakeHandle(void* actor, const Piece& p, std::uint32_t& handle, std::uint32_t& total, std::uint32_t& carried)
 		{
@@ -115,7 +119,7 @@ namespace swl::strip
 			bool                pairWorn = false;
 			const StripEntry    found = FindStripEntry(list, p.object, p.instance, index, total);
 			carried = CarriedOf(list, p.object, p.instance, pairWorn);
-			if (found == StripEntry::Found) {
+			if (found == StripEntry::Found || found == StripEntry::Stacked) {
 				// Never fall back to a removal without a handle: that is the matching this replaces.
 				engine::g.makeItemHandle(&handle, game::At<std::uint32_t>(list, game::kList_OwnerHandle), index);
 			}
@@ -135,7 +139,8 @@ namespace swl::strip
 			Piece&           p = pieces[i];
 			std::uint32_t    handle = game::kNoHandle, total = 0, carried = 0;
 			const StripEntry made = MakeHandle(actor, p, handle, total, carried);
-			const bool       named = made == StripEntry::Found && handle != game::kNoHandle;
+			const bool       stacked = made == StripEntry::Stacked;
+			const bool       named = (made == StripEntry::Found || stacked) && handle != game::kNoHandle;
 			bool             gone = false;
 			if (named) {
 				RemoveRequest request;
@@ -153,16 +158,19 @@ namespace swl::strip
 				if (void* const registry = *engine::g.handleRegistry; registry) {
 					engine::g.releaseItemHandle(registry, &handle);
 				}
-				// Gone: nothing of the pair is worn any more and the object's total fell by exactly one.
-				bool                wornAfter = true;
+				// Gone: the object's total fell by exactly one, and nothing of the pair is worn any more (one copy) or the
+				// rest of the stack is still worn (stacked).
+				bool                wornAfter = !stacked;
 				const std::uint32_t left = CarriedNow(actor, p, wornAfter);
-				gone = left + 1 == carried && !wornAfter;
+				gone = left + 1 == carried && wornAfter == stacked;
 			}
-			removed |= gone ? p.bits : 0u;
+			removed |= gone && !stacked ? p.bits : 0u;  // a stacked piece is still worn
 			if (g_settings.logChecks) {
 				const std::uint32_t id = game::FormId(actor), item = game::FormId(p.object);
-				if (made == StripEntry::WornStack) {
-					log::Line("strip %08X item=%08X bit=%u FAILED: worn entry holds %u copies, not removed", id, item, p.bits, total);
+				if (stacked && named) {
+					log::Line(gone ? "strip %08X item=%08X bit=%u one of %u copies (stacked spare kept)" :
+					                 "strip %08X item=%08X bit=%u one of %u copies FAILED: total did not fall by exactly one, or no longer worn",
+						id, item, p.bits, total);
 				} else {
 					const char* why = made == StripEntry::NotWorn     ? " FAILED: no worn entry of it left, not removed" :
 					                  made == StripEntry::EarlierCopy ? " FAILED: an entry of the same object is before the worn one, not removed" :

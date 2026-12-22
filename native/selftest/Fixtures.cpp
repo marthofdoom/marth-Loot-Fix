@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 
 namespace swl::selftest
 {
@@ -23,6 +25,7 @@ namespace swl::selftest
 		bool g_toggled = false;      // tgm, tcai and tdetect are toggled once (odd count = on)
 		bool g_selected = false;     // a prid ran
 		bool g_soakToggled = false;  // the soak's tgm and tdetect are on
+		bool g_soakNoDetect = false; // the soak's tdetect is toggled (nobody detects)
 
 		// Spawn tickets (SpawnIssue, Sweep).
 		struct Ticket
@@ -73,7 +76,7 @@ namespace swl::selftest
 		g_seen = LastCreated();
 	}
 
-	std::uint32_t SpawnIssue(std::uint32_t base)
+	std::uint32_t SpawnIssue(std::uint32_t base, std::uint32_t distance, std::uint32_t direction)
 	{
 		// One spawn in flight at a time (review F1): PlaceAtMe clears the last-created list, so two placeatme lines run
 		// in one drain would leave only the second's actor in it and the first unregistered. Refused while one is open.
@@ -81,7 +84,11 @@ namespace swl::selftest
 			return kNoTicket;
 		}
 		g_tickets.push_back(Ticket{ base });
-		Console("player.placeatme %X 1", base);
+		if (distance) {
+			Console("player.placeatme %X 1 %u %u", base, distance, direction);
+		} else {
+			Console("player.placeatme %X 1", base);
+		}
 		return static_cast<std::uint32_t>(g_tickets.size() - 1);
 	}
 
@@ -174,11 +181,17 @@ namespace swl::selftest
 		Console("prid %08X", id);
 	}
 
-	void Kill(std::uint32_t id)
+	void On(std::uint32_t id, const char* format, ...)
 	{
-		Select(id);
-		Console("kill");
+		char    command[200];
+		va_list arguments;
+		va_start(arguments, format);
+		std::vsnprintf(command, sizeof(command), format, arguments);
+		va_end(arguments);
+		Console("%08X.%s", id, command);
 	}
+
+	void Kill(std::uint32_t id) { On(id, "kill"); }
 
 	void NoteTaken(std::uint32_t form, std::uint32_t count)
 	{
@@ -201,6 +214,8 @@ namespace swl::selftest
 
 	std::uint32_t FixtureCount() { return static_cast<std::uint32_t>(g_registry.size()); }
 
+	std::vector<std::uint32_t> FixtureIds() { return g_registry; }
+
 	bool TogglesOn() { return g_toggled; }
 
 	void SoakTogglesOn()
@@ -211,6 +226,16 @@ namespace swl::selftest
 		Console("tgm");
 		Console("tdetect");
 		g_soakToggled = true;
+		g_soakNoDetect = true;
+	}
+
+	void SoakDetect(bool on)
+	{
+		if (!g_soakToggled || on != g_soakNoDetect) {
+			return;  // already as asked
+		}
+		Console("tdetect");
+		g_soakNoDetect = !on;
 	}
 
 	void SoakTogglesOff()
@@ -219,8 +244,11 @@ namespace swl::selftest
 			return;
 		}
 		Console("tgm");
-		Console("tdetect");
+		if (g_soakNoDetect) {
+			Console("tdetect");
+		}
 		g_soakToggled = false;
+		g_soakNoDetect = false;
 	}
 
 	void CleanupBegin()
@@ -265,9 +293,8 @@ namespace swl::selftest
 				if (Removed(id)) {
 					continue;  // gone already: nothing to send
 				}
-				Select(id);
-				Console("disable");
-				Console("markfordelete");
+				On(id, "disable");
+				On(id, "markfordelete");
 				g_clean.ticks = 0;
 			}
 			std::uint32_t notRemoved = 0;

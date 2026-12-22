@@ -522,6 +522,11 @@ namespace
 
 	void OnMessage(SFSEMessagingInterface::Message* message)
 	{
+#ifdef LOOTFIX_DEV_SELFTEST
+		if (message) {
+			selftest::OnGameMessage(message->type);
+		}
+#endif
 		if (message && message->type == SFSEMessagingInterface::kMessage_PostDataLoad) {
 			OnDataLoaded();
 #ifdef LOOTFIX_DEV_SELFTEST

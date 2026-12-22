@@ -39,6 +39,7 @@ namespace swl::selftest
 			const std::uint32_t*  playerHandle = nullptr;
 			const volatile std::uint64_t* consoleQueued = nullptr;  // 0x591DC20: lines published by the executor
 			const volatile std::uint64_t* consoleDone = nullptr;    // 0x591DC40: lines the drain ran to the end
+			const float*          timeScaleGround = nullptr;  // fCalendarTimeScaleGround's value (0x5EA64E0)
 		};
 		Calls g_calls;
 
@@ -117,6 +118,7 @@ namespace swl::selftest
 		g_calls.playerHandle = reinterpret_cast<const std::uint32_t*>(at(kSt_PlayerHandle));
 		g_calls.consoleQueued = reinterpret_cast<const volatile std::uint64_t*>(at(kSt_ConsoleQueued));
 		g_calls.consoleDone = reinterpret_cast<const volatile std::uint64_t*>(at(kSt_ConsoleDone));
+		g_calls.timeScaleGround = reinterpret_cast<const float*>(at(kSt_TimeScaleGround));
 	}
 
 	void Console(const char* format, ...)
@@ -199,6 +201,8 @@ namespace swl::selftest
 		value = game::At<float>(global, kGlobal_Value);
 		return true;
 	}
+
+	float TimescaleGround() { return *g_calls.timeScaleGround; }
 
 	bool Disabled(const void* ref) { return (game::At<std::uint32_t>(ref, kForm_Flags) & kFormFlag_Disabled) != 0; }
 	void*         Player() { return g_refs.player ? *g_refs.player : nullptr; }
