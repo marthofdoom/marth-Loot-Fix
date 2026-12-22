@@ -19,6 +19,14 @@
 // requested and run inside one pass after the seat (INFERRED possible for a menu's request; not READ where menus run):
 // taken as a load only if no other request was seen either and the main loop stopped for kUnseenLoadGapMs or more
 // (a load stops it: run 6 OBSERVED 3165 ms for a small save; the save before it did not stop the seat at all).
+//
+// Fix round "runs 12-14: the load watch triggers the hang" (_local/HANDOFF-V1.md). A request alone clears nothing:
+// until the load has run, the world the jobs act on is still the one the deaths and requests were made in (no frame
+// seat runs during the load, PLAN-THREADING.md 6), so the jobs go on as they did before the watch (7f94b2e). Only a
+// load that has run (Loaded, GapLoad) moves the epoch and empties the clothes jobs and raw notes; repair requests are
+// never dropped (MaskFix.h, PendingRepairs). OBSERVED: with the old clears T16's second coc hung in 5 of 6 trips,
+// without the watch in 0 of 17; the clears were the only engine-visible difference (the marker's clothes job on the
+// load-request frame, and the repair job's reads of the reloaded bodies).
 namespace swl
 {
 	inline constexpr std::size_t   kSaveLoad_Requests = 0x50;   // u32
@@ -29,8 +37,8 @@ namespace swl
 	enum class LoadSeen : std::uint8_t
 	{
 		None,
-		Requested,   // a load request appeared: clear now, the old world's pending state is not wanted any more
-		Loaded,      // the requested load ran since the last seat: clear again (what came in during the load too)
+		Requested,   // a load request appeared: armed, nothing cleared (the load has not run: the world is the old one)
+		Loaded,      // the requested load ran since the last seat: clear (what came in during the load too)
 		GapLoad,     // a save/load started with no request seen, and the main loop stopped: taken as a load
 		NotALoad,    // a save/load started with no load request seen and no long stop: a save; nothing cleared
 	};
@@ -42,6 +50,9 @@ namespace swl
 		bool          other = false;  // a request other than a load was in the word at the last seat
 		std::uint64_t stamp = 0;
 	};
+
+	// The seat moves the epoch and empties the clothes jobs and raw notes only for a load that has run.
+	inline bool ClearsPending(LoadSeen seen) { return seen == LoadSeen::Loaded || seen == LoadSeen::GapLoad; }
 
 	// requests: the word +0x50; stamp: +0x950; gapMs: wall time since the previous frame seat run.
 	inline LoadSeen WatchLoad(LoadWatch& w, std::uint32_t requests, std::uint64_t stamp, std::uint64_t gapMs)

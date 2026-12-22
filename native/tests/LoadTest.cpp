@@ -518,7 +518,7 @@ int wmain(int argc, wchar_t** argv)
 		// on another thread the next frame seat does it, once.
 		Check(Count(text, "load: cleared") == 0, "no load line before a PreLoadGame message");
 		Send(SFSEMessagingInterface::kMessage_PreLoadGame);
-		Check(Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes, 0 repair requests") == 1 && !Logged("(at the frame seat"),
+		Check(Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes; kept 0 repair requests") == 1 && !Logged("(at the frame seat"),
 			"PreLoadGame on the main thread: cleared in the handler, one line");
 		*mainId = GetCurrentThreadId() + 1;  // the message now comes on "another" thread
 		Send(SFSEMessagingInterface::kMessage_PreLoadGame);
@@ -530,7 +530,7 @@ int wmain(int argc, wchar_t** argv)
 		ok &= CallFrameSeat(image, queue);
 		char deferred[200];
 		std::snprintf(deferred, sizeof(deferred),
-			"load: cleared 0 clothes jobs, 0 notes, 0 repair requests (at the frame seat: PreLoadGame came on thread %lu, main thread %lu, another thread)",
+			"load: cleared 0 clothes jobs, 0 notes; kept 0 repair requests (at the frame seat: PreLoadGame came on thread %lu, main thread %lu, another thread)",
 			GetCurrentThreadId(), GetCurrentThreadId() + 1);
 		Check(ok && Logged(deferred) && Count(ReadLog(), "load: cleared") == 2, "PreLoadGame on another thread: cleared at the next frame seat, once");
 		// Fix round "run 6: load detection": the seat's own watch of the save/load manager (SFSE 0.2.21 sends no
@@ -545,19 +545,21 @@ int wmain(int argc, wchar_t** argv)
 			ok &= CallFrameSeat(image, queue);
 			*frame = 13;
 			ok &= CallFrameSeat(image, queue);  // still waiting: no second line
-			Check(ok && Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes, 0 repair requests (a load was requested: requests 4000)") == 1 &&
-			          Count(ReadLog(), "load: cleared") == 3,
-				"load watch: a load request in +0x50 clears at the frame seat, once");
+			// Fix round "runs 12-14: the load watch triggers the hang": a request arms the watch and clears nothing.
+			Check(ok && Count(ReadLog(), "load: a load was requested (requests 4000): nothing cleared until it has run") == 1 &&
+			          Count(ReadLog(), "load: cleared") == 2,
+				"load watch: a load request in +0x50 is logged once at the frame seat and clears nothing (the load has not run)");
 			Put(manager, 0x50, 0u);
 			Put(manager, 0x950, std::uint64_t{ 123456789 });  // the load started (and ran) since the last seat
 			*frame = 14;
 			ok = CallFrameSeat(image, queue);
-			Check(ok && Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes, 0 repair requests (after the load)") == 1 && Count(ReadLog(), "load: cleared") == 4,
-				"load watch: +0x950 moved while armed: cleared again, after the load");
+			Check(ok && Count(ReadLog(), "load: cleared 0 clothes jobs, 0 notes; kept 0 repair requests (after the load)") == 1 &&
+			          Count(ReadLog(), "load: cleared") == 3,
+				"load watch: +0x950 moved while armed: cleared once, after the load, repair requests kept");
 			Put(manager, 0x950, std::uint64_t{ 123456790 });  // a save: no request seen, no stop
 			*frame = 15;
 			ok = CallFrameSeat(image, queue);
-			Check(ok && Count(ReadLog(), "load: cleared") == 4, "load watch: +0x950 moved with no load request and no stop: a save, nothing cleared");
+			Check(ok && Count(ReadLog(), "load: cleared") == 3, "load watch: +0x950 moved with no load request and no stop: a save, nothing cleared");
 			Put(image, kSaveLoadManager, static_cast<void*>(nullptr));
 		}
 		*mainId = 0;

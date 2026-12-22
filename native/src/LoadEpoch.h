@@ -8,6 +8,9 @@
 // epoch moves on and the main-thread lists are emptied (Main.cpp, OnPreLoadGame). The hooks stamp what they push into
 // the rings with the epoch (one atomic load: no lock, no allocation, no log); the jobs drop a popped item whose stamp is
 // not the current epoch, so an item pushed before the message but popped after it is dropped too.
+// Fix round "runs 12-14: the load watch triggers the hang": this covers the clothes jobs and raw notes only (S7 deaths,
+// S5 notes). Repair requests are not stamped and cross a load (MaskFix.h, PendingRepairs); the frame seat's watch
+// moves the epoch only once the load has run (LoadWatch.h, ClearsPending).
 namespace swl
 {
 	class LoadEpoch

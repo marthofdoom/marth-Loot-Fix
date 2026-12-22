@@ -251,13 +251,13 @@ namespace
 	std::atomic<std::uint32_t> g_clearThread{ 0 };
 	std::atomic<std::uint32_t> g_clearMain{ 0 };
 
-	// Main thread, no job running: every clothes job, raw mask note and pending repair request goes.
+	// Main thread, no job running: every clothes job and raw mask note goes. Repair requests stay (fix round "runs
+	// 12-14: the load watch triggers the hang", MaskFix.h PendingRepairs): the line gives how many are kept.
 	void ClearPending(const char* where)
 	{
 		std::size_t jobs = 0, notes = 0;
 		clothes::ClearOnLoad(jobs, notes);
-		const std::size_t repairs = mask::ClearOnLoad();
-		log::Line("load: cleared %zu clothes jobs, %zu notes, %zu repair requests%s", jobs, notes, repairs, where);
+		log::Line("load: cleared %zu clothes jobs, %zu notes; kept %zu repair requests%s", jobs, notes, mask::PendingRepairs(), where);
 	}
 
 	// Fix round "run 6: load detection" (LoadWatch.h): SFSE 0.2.21 never sends PreLoadGame, so the seat watches the
@@ -276,13 +276,15 @@ namespace
 		}
 		const std::uint32_t requests = *reinterpret_cast<const volatile std::uint32_t*>(manager + kSaveLoad_Requests);
 		const std::uint64_t stamp = *reinterpret_cast<const volatile std::uint64_t*>(manager + kSaveLoad_OpStart);
-		char                where[160];
-		switch (WatchLoad(g_loadWatch, requests, stamp, gap)) {
+		char           where[160];
+		const LoadSeen seen = WatchLoad(g_loadWatch, requests, stamp, gap);
+		switch (seen) {
 		case LoadSeen::None:
 			return;
 		case LoadSeen::Requested:
-			std::snprintf(where, sizeof(where), " (a load was requested: requests %04X)", requests);
-			break;
+			// Fix round "runs 12-14" (LoadWatch.h): armed only; the jobs go on in the old world until the load has run.
+			log::Line("load: a load was requested (requests %04X): nothing cleared until it has run", requests);
+			return;
 		case LoadSeen::Loaded:
 			std::snprintf(where, sizeof(where), " (after the load)");
 			break;
@@ -294,6 +296,9 @@ namespace
 			if (g_settings.logChecks) {
 				log::Line("load watch: a save started (no load request seen, main loop stopped %llu ms): nothing cleared", static_cast<unsigned long long>(gap));
 			}
+			return;
+		}
+		if (!ClearsPending(seen)) {
 			return;
 		}
 		g_loadEpoch.Next();

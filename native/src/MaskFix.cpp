@@ -4,7 +4,6 @@
 #include "Eligible.h"
 #include "Engine.h"
 #include "Game.h"
-#include "LoadEpoch.h"
 #include "Log.h"
 #include "Queue.h"
 #include "RetryList.h"
@@ -82,28 +81,20 @@ namespace swl::mask
 			clothes::NoteRawMask(game::FormId(actor), m);
 		}
 		if (cache && now != c) {
-			g_requests.Push(RepairRequest{ game::FormId(actor), now, g_loadEpoch.Now() });
+			g_requests.Push(RepairRequest{ game::FormId(actor), now });
 		}
 		return c;
 	}
 
-	std::size_t ClearOnLoad() { return g_pending.Clear(); }
+	std::size_t PendingRepairs() { return g_pending.Size(); }
 
 	void RunRepairJob()
 	{
 		RepairRequest request;
-		std::uint64_t stale = 0;  // pushed before the last save load (LoadEpoch.h): dropped
-		while (g_requests.Pop(request)) {
-			if (!g_loadEpoch.Current(request.epoch)) {
-				++stale;
-				continue;
-			}
+		while (g_requests.Pop(request)) {  // kept across a save load (MaskFix.h, PendingRepairs)
 			g_pending.Add(request);
 		}
 		const bool logChecks = g_settings.logChecks;
-		if (stale && logChecks) {
-			log::Line("repair: %llu requests from before the load dropped", static_cast<unsigned long long>(stale));
-		}
 		if (const std::uint64_t dropped = g_requests.TakeDropped() + g_pending.TakeDropped(); dropped && logChecks) {
 			log::Line("repair: %llu requests dropped (queue full)", static_cast<unsigned long long>(dropped));
 		}

@@ -8,8 +8,7 @@ namespace swl
 	struct RepairRequest
 	{
 		std::uint32_t id = 0;       // actor form id
-		std::uint32_t before = 0;   // the cache when the request was made
-		std::uint32_t epoch = 0;    // g_loadEpoch at the push (LoadEpoch.h): a request from before a save load is dropped
+		std::uint32_t before = 0;   // the cache when the request was made (for the log line only)
 	};
 
 	// The repair job's pending list (main thread only). One entry per actor, oldest first; full = the oldest goes.
@@ -65,7 +64,8 @@ namespace swl
 			return expired;
 		}
 
-		// Every entry goes; returns how many there were (a save load, LoadEpoch.h). The drop count is kept.
+		// Every entry goes; returns how many there were. The drop count is kept. (Not called at a save load since fix
+		// round "runs 12-14": repair requests cross a load, MaskFix.h.)
 		std::size_t Clear()
 		{
 			const std::size_t n = size_;

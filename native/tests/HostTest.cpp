@@ -459,7 +459,7 @@ static void TestSeats(const char* exePath, const char* libPath)
 		Check(WatchLoad(w, 0, 100, 0) == LoadSeen::None, "load watch: first seat, nothing requested: nothing");
 		Check(WatchLoad(w, 0, 100, 16) == LoadSeen::None, "load watch: same start, nothing requested: nothing");
 		Check(WatchLoad(w, 0x4000, 100, 16) == LoadSeen::Requested && WatchLoad(w, 0x4000, 100, 16) == LoadSeen::None,
-			"load watch: a console load request clears once, not again while it waits");
+			"load watch: a console load request is seen once, not again while it waits");
 		Check(WatchLoad(w, 0, 200, 3165) == LoadSeen::Loaded && WatchLoad(w, 0, 200, 16) == LoadSeen::None,
 			"load watch: the start moved while armed: the load ran, cleared once");
 		Check(WatchLoad(w, 0, 300, 40) == LoadSeen::NotALoad, "load watch: the start moved with no request and no stop: a save, nothing cleared");
@@ -475,6 +475,19 @@ static void TestSeats(const char* exePath, const char* libPath)
 		LoadWatch first;
 		Check(WatchLoad(first, 0x4, 9, 0) == LoadSeen::Requested && WatchLoad(first, 0, 10, 0) == LoadSeen::Loaded,
 			"load watch: a request already there at the first seat is armed");
+		// Fix round "runs 12-14: the load watch triggers the hang": only a load that has run clears (and moves the epoch).
+		Check(ClearsPending(LoadSeen::Loaded) && ClearsPending(LoadSeen::GapLoad) && !ClearsPending(LoadSeen::Requested) &&
+		          !ClearsPending(LoadSeen::None) && !ClearsPending(LoadSeen::NotALoad),
+			"load watch: only Loaded and GapLoad clear; a request alone, a save and nothing clear nothing");
+		// A console load as T15 makes it: request seen at one seat, the load run before the next; one clear, after it.
+		LoadWatch t15;
+		int       clears = 0;
+		const struct { std::uint32_t requests; std::uint64_t stamp, gap; } seats[] = { { 0, 5, 0 }, { 0x4000, 5, 16 }, { 0x4000, 5, 16 },
+			{ 0, 6, 2948 }, { 0, 6, 16 }, { 0, 6, 16 } };
+		for (const auto& s : seats) {
+			clears += ClearsPending(WatchLoad(t15, s.requests, s.stamp, s.gap)) ? 1 : 0;
+		}
+		Check(clears == 1, "load watch: a console load (request, then the load ran): exactly one clear, after the load");
 	}
 
 	// Kinds must match what Main.cpp assumes about the order.
