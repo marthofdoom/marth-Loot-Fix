@@ -75,6 +75,11 @@ namespace swl::selftest
 
 	std::uint32_t SpawnIssue(std::uint32_t base)
 	{
+		// One spawn in flight at a time (review F1): PlaceAtMe clears the last-created list, so two placeatme lines run
+		// in one drain would leave only the second's actor in it and the first unregistered. Refused while one is open.
+		if (OpenSpawns() != 0) {
+			return kNoTicket;
+		}
 		g_tickets.push_back(Ticket{ base });
 		Console("player.placeatme %X 1", base);
 		return static_cast<std::uint32_t>(g_tickets.size() - 1);
@@ -277,8 +282,9 @@ namespace swl::selftest
 				g_clean.phase = 1;
 			} else if (timedOut) {
 				g_clean.left = notRemoved + open;
-				Out("cleanup: after %llu s %u fixtures not removed, %u spawns still open, %llu console lines queued: tgm, tcai and tdetect stay ON",
-					static_cast<unsigned long long>(kCleanupSeconds), notRemoved, open, static_cast<unsigned long long>(ConsolePending()));
+				Out("cleanup: after %llu s %u fixtures not removed, %u spawns still open, %llu console lines queued: %s",
+					static_cast<unsigned long long>(kCleanupSeconds), notRemoved, open, static_cast<unsigned long long>(ConsolePending()),
+					g_clean.left ? "tgm, tcai and tdetect stay ON" : "nothing left, the toggles go back");
 				g_clean.phase = 1;
 			} else {
 				return false;

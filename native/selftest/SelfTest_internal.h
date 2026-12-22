@@ -113,6 +113,7 @@ namespace swl::selftest
 	// asked has moved on (run 2: two pirates arrived after their tests and stayed). With no console line pending and
 	// the list unchanged, every open ticket resolves as "placeatme made nothing". One spawn in flight at a time.
 	void          SpawnWatchStart();  // RUN start: the list as it is now is not ours
+	constexpr std::uint32_t kNoTicket = 0xFFFFFFFFu;  // SpawnIssue refused: an earlier spawn is still open
 	std::uint32_t SpawnIssue(std::uint32_t base);
 	void          Sweep();
 	std::uint32_t OpenSpawns();       // tickets not resolved yet

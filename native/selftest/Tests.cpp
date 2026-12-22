@@ -57,6 +57,11 @@ namespace swl::selftest
 		{
 			if (c.phase == 0) {
 				c.ticket = SpawnIssue(base);
+				if (c.ticket == kNoTicket) {
+					c.End(Result::Invalid, "spawn: an earlier spawn is still open (" + Num(OpenSpawns()) +
+						"); its actor is still registered and removed by the cleanup");
+					return true;
+				}
 				c.Step("spawn queued base=%08X ticket=%u", base, c.ticket);
 				c.To(kPhaseSpawnWait);
 				return true;
