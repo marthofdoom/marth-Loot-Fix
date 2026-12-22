@@ -23,8 +23,10 @@ namespace swl
 	//   Found:       the worn entry holds exactly one copy and no entry before it is of the same object (any instance):
 	//                the walk's first equal entry is the worn one itself, unequipped and deleted by the engine.
 	//   Stacked:     the same, but the worn entry holds more than one copy (`total`; owner ruling 2026-12-21: "delete
-	//                one copy from the stack"): one copy is deleted, the entry stays worn with the rest, which stay loot.
-	//   NotWorn:     no entry of the pair is worn any more.
+	//                one copy from the stack"): one copy is deleted, the entry stays worn with the rest, and the strip
+	//                then unequips the rest (Unequip 0x19A2780, as at 0xB67191), which stays as unworn loot.
+	//   NotWorn:     no entry of the pair is worn any more, or the first worn one holds 0 copies (review finding 1:
+	//                the removal would unequip it, take nothing and walk on to a later equal entry).
 	//   EarlierCopy: an entry of the same object is before the worn one: if the engine counts it equal it would be
 	//                deleted in the piece's place, a never-worn copy, while the piece stays worn. Refused (also when the
 	//                worn entry is a stack).
@@ -40,6 +42,6 @@ namespace swl
 
 	// How many of `object` the list holds (any instance, worn or not), and whether an entry of {object, instance} is
 	// still worn. The strip counts it a success only when the total fell by exactly one and nothing of the pair is
-	// worn any more (Found), or the pair is still worn (Stacked). Reads only; the caller holds the inventory lock.
+	// worn any more (Found; Stacked after its unequip of the rest). Reads only; the caller holds the inventory lock.
 	std::uint32_t CarriedOf(const void* list, const void* object, const void* instance, bool& pairWorn);
 }

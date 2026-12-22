@@ -580,8 +580,9 @@ namespace swl::selftest
 		enum class Expect : std::uint8_t
 		{
 			Found,        // removed: one copy, unworn after
-			Stacked,      // one copy of the worn stack deleted, the rest still worn (owner ruling 2026-12-21)
+			Stacked,      // one copy of the worn stack deleted (owner ruling 2026-12-21), then the rest unequipped: unworn loot
 			EarlierCopy,  // refused: an entry of the same object is before the worn one
+			NotWorn,      // refused: no worn entry of the pair, or its stacks sum to 0 (review finding 1)
 		};
 		const char* ExpectName(Expect e)
 		{
@@ -589,6 +590,7 @@ namespace swl::selftest
 			case Expect::Found: return "found";
 			case Expect::Stacked: return "stacked";
 			case Expect::EarlierCopy: return "earlier.copy";
+			case Expect::NotWorn: return "not.worn";
 			}
 			return "?";
 		}
@@ -610,6 +612,7 @@ namespace swl::selftest
 			const void* wornInstance = nullptr;
 			const void* spareInstance = nullptr;  // the first other entry of the object after the worn one
 			std::uint32_t total = 0;
+			std::uint32_t stacks = 0;  // the worn entry's stack count (review finding 3: one stack of 2 or two of 1)
 			std::string text;
 		};
 
@@ -627,6 +630,7 @@ namespace swl::selftest
 					seenWorn = true;
 					wornAt = n - 1;
 					l.total = it.total;
+					l.stacks = it.stacks;
 					l.wornInstance = it.instance;
 					continue;
 				}
@@ -636,8 +640,9 @@ namespace swl::selftest
 					l.spareInstance = it.instance;
 				}
 			}
-			l.expect = earlier ? Expect::EarlierCopy : l.total != 1 ? Expect::Stacked : Expect::Found;
+			l.expect = earlier ? Expect::EarlierCopy : l.total > 1 ? Expect::Stacked : l.total == 1 ? Expect::Found : Expect::NotWorn;
 			l.text = "entries=" + Num(n) + " worn.at=" + (seenWorn ? Num(wornAt) : std::string("none")) + " worn.total=" + Num(l.total) +
+			         " worn.stacks=" + Num(l.stacks) +
 			         " earlier=" + (earlier ? "1" : "0") + " expect=" + ExpectName(l.expect);
 			return l;
 		}
@@ -710,8 +715,9 @@ namespace swl::selftest
 
 		// The strip's verdict on one body (T05 to T08): every worn suit, helmet or pack none of whose bits is set in the
 		// mask it died with gets one `strip <id> item=` line. What is expected of each comes from its own layout at the
-		// kill (review F3): found: gone by exactly one, no longer worn; stacked: one copy gone, the rest still worn;
-		// both: the removal call wrote no world reference (out handle 0). Earlier copy: refused, all still there. Nothing
+		// kill (review F3): found: gone by exactly one, no longer worn; stacked: one copy gone, the rest unequipped (fix
+		// round "stacked spare unequipped"); both: the removal call wrote no world reference (out handle 0). Earlier copy
+		// or a worn entry of 0 copies: refused, all still there. Nothing
 		// of any piece reached the player, and no other form lost anything (review F2).
 		void CheckStrip(Ctx& c, const Hide& h, const Snapshot& after)
 		{
@@ -752,21 +758,20 @@ namespace swl::selftest
 					break;
 				case Expect::Stacked:
 					{
-						const std::string text = " one of " + Num(l.total) + " copies (stacked spare kept)";
+						const std::string text = " one of " + Num(l.total) + " copies deleted, the spare unequipped";
 						c.Check((n + "line").c_str(), !failed && line.find(text) != std::string::npos, line.empty() ? "none" : line, start + "<n>" + text);
 						c.Check((n + "removed.one").c_str(), now + 1 == was, Num(now), Num(was - 1));
-						// The rest of the stack: the same entry (instance), still worn.
-						bool rest = false;
-						for (const Item& a : after.items) {
-							rest |= a.object == it.object && a.instance == l.wornInstance && a.worn != 0;
-						}
-						c.Check((n + "rest.still.worn").c_str(), rest, rest ? "worn" : "not worn", "the stack's entry, worn");
+						// The rest of the stack: still carried (removed.one), and no entry of the object worn any more.
+						c.Check((n + "rest.unworn").c_str(), !worn && now != 0, Num(now) + " carried, " + (worn ? "worn" : "not worn"),
+							Num(was - 1) + " carried, not worn");
 						c.Check((n + "no.world.ref").c_str(), called && out == 0, called ? Hex8(out) : "no removal call", "out handle 00000000");
 						break;
 					}
 				case Expect::EarlierCopy:
+				case Expect::NotWorn:
 					{
-						const char* text = "FAILED: an entry of the same object is before the worn one";
+						const char* text = l.expect == Expect::EarlierCopy ? "FAILED: an entry of the same object is before the worn one" :
+						                                                     "FAILED: no worn entry of it left";
 						c.Check((n + "refused.line").c_str(), line.find(text) != std::string::npos, line.empty() ? "none" : line, text);
 						// Nothing deleted: the same total and every entry of the object still there (instances compared).
 						std::uint32_t missing = 0;
@@ -837,7 +842,8 @@ namespace swl::selftest
 				c.Check((p + "cache.15").c_str(), after.cache == 0x15, Hex2(after.cache), "15");
 				return;
 			}
-			const bool suitStays = h.spec.spare != Spare::None && h.suit.expect != Expect::Found;
+			// Stacked: the rest of the suit is unequipped by the strip, so no suit is worn and no clothes are added.
+			const bool suitStays = h.spec.spare != Spare::None && (h.suit.expect == Expect::EarlierCopy || h.suit.expect == Expect::NotWorn);
 			if (h.spec.clothes) {
 				// T05: the clothes the body wore stay, nothing is added.
 				const bool added = SawLine(c.mark, "clothes " + id + " added=", nullptr, &line);
@@ -1304,8 +1310,8 @@ namespace swl::selftest
 		// engine's entry equality (0x63F060: object, flag 0x20, quest item, playability, instance data, extras; not the
 		// worn bits) merges any copy the console can add, so a separate spare entry (the strip's "found with a spare
 		// after it" and "earlier copy" layouts) cannot be staged from the console: those stay HostTest cases. Body 1
-		// ("stack") must die with the stacked layout and is graded on it (owner ruling 2026-12-21: one copy deleted, the
-		// rest still worn). Body 2 ("restack") is graded on whatever layout it has at the kill, which it names.
+		// ("stack") must die with the stacked layout and is graded on it (owner ruling 2026-12-21: one copy deleted, then
+		// the rest unequipped: unworn loot). Body 2 ("restack") is graded on whatever layout it has at the kill, which it names.
 		void T07(Ctx& c)
 		{
 			const std::uint32_t k = c.step >= 2 ? 1u : 0u;  // step: 0 new, 1 stack running, 2 restack new, 3 restack running
@@ -1407,8 +1413,9 @@ namespace swl::selftest
 				std::uint32_t out = kNoHandle;
 				const bool    called = StripTapOf(c.count, c.body, form, out);
 				if (l.find(" one of ") != std::string::npos) {
-					// A stacked piece (one copy of the worn stack deleted): the rest stays worn.
-					c.Check(("removed." + Hex8(form) + ".rest.still.worn").c_str(), WornForm(after, form), WornForm(after, form) ? "worn" : "not worn", "worn");
+					// A stacked piece (one copy of the worn stack deleted): the rest is unequipped, still carried.
+					c.Check(("removed." + Hex8(form) + ".rest.unworn").c_str(), !WornForm(after, form) && CarriedOf(after, form) != 0,
+						Num(CarriedOf(after, form)) + " carried, " + (WornForm(after, form) ? "worn" : "not worn"), "carried, not worn");
 				} else {
 					c.Check(("removed." + Hex8(form) + ".not.worn").c_str(), !WornForm(after, form), WornForm(after, form) ? "worn" : "not worn", "not worn");
 				}

@@ -251,6 +251,7 @@ namespace swl::selftest
 			it.object = form;
 			it.instance = Ptr(entry, kEntry_Instance);
 			it.total = StackTotal(entry);
+			it.stacks = At<std::uint32_t>(entry, kEntry_StackCount);
 			it.worn = At<std::uint32_t>(entry, kEntry_Flags) & 7;
 			it.bits = it.type == kType_Armor ? BitsOf(form) : 0;
 			if (listing) {

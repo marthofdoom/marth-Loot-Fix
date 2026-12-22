@@ -101,6 +101,9 @@ namespace swl::selftest
 		// INFERRED: game units of about 1.43 cm, so 1000 is about 14 m in front of the player.
 		constexpr std::uint32_t kFightDistance = 1000;
 		constexpr std::uint64_t kFightSpawnFrames = 300;
+		// A pirate's spawn that cannot be issued because an earlier ticket is still open (one spawn in flight) for this
+		// many frames skips the fight (review finding 3): its pirates so far go through the fight's cleanup, tgm stays on.
+		constexpr std::uint64_t kFightBlockedFrames = 600;
 		struct Scene
 		{
 			std::string   name, cell, marker;
@@ -119,6 +122,8 @@ namespace swl::selftest
 			std::uint64_t     sceneFrame = 0;
 			std::uint32_t     fightStep = 0, ticket = 0, fightLeft = 0;
 			std::uint64_t     ticketFrame = 0;
+			bool              blocked = false;      // SpawnIssue refused since blockedFrame (an earlier ticket open)
+			std::uint64_t     blockedFrame = 0;
 			std::uint32_t     step = 0;  // Travel: 0 coc, 1 marker
 			std::uint32_t     fromCell = 0;
 			std::uint32_t     inRow = 0;
@@ -594,6 +599,7 @@ namespace swl::selftest
 			if (here) {
 				g_soak.settleStart = Clock::now();
 				g_soak.fightStep = 0;
+				g_soak.blocked = false;
 				g_state = State::Settle;
 				return;
 			}
@@ -669,6 +675,7 @@ namespace swl::selftest
 			g_soak.arrived = true;
 			g_soak.settleStart = Clock::now();
 			g_soak.fightStep = 0;
+			g_soak.blocked = false;
 			g_state = State::Settle;
 		}
 
@@ -684,8 +691,26 @@ namespace swl::selftest
 				if (g_soak.fightStep % 2 == 0) {
 					g_soak.ticket = SpawnIssue(kFightBase, kFightDistance, 0);
 					if (g_soak.ticket == kNoTicket) {
-						return;  // an earlier spawn is still open: next frame
+						// An earlier spawn is still open: next frame, for up to kFightBlockedFrames. A ticket that never
+						// resolves (its line never ran, or a "not made in time" pirate's) would otherwise hold the soak here.
+						if (!g_soak.blocked) {
+							g_soak.blocked = true;
+							g_soak.blockedFrame = g_frame;
+						}
+						if (g_frame - g_soak.blockedFrame < kFightBlockedFrames) {
+							return;
+						}
+						Out("SCENE skip %s reason=fight.spawn.timeout (pirate %u not issued: %u spawn tickets still open after %llu frames, %llu console lines "
+						    "queued); the pirates so far are removed as the fight's fixtures, tgm stays on until that cleanup ends wall=%s",
+							s.name.c_str(), g_soak.fightStep / 2 + 1, OpenSpawns(), static_cast<unsigned long long>(kFightBlockedFrames),
+							static_cast<unsigned long long>(ConsolePending()), WallMs().c_str());
+						g_soak.blocked = false;
+						SoakDetect(false);  // as at a fight's end (already so: detection comes on only after the last pirate)
+						CleanupBegin();
+						g_state = State::FightCleanup;
+						return;
 					}
+					g_soak.blocked = false;
 					g_soak.ticketFrame = g_frame;
 					++g_soak.fightStep;
 					return;

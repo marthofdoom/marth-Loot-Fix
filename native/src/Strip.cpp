@@ -109,7 +109,7 @@ namespace swl::strip
 		// worn entry (owner ruling 2026-12-21): the count of 1 is below its total, so the step skips the unequip (jb at
 		// 0xB67152; the handle path passes 0 as the walk's fourth argument, 0xB67AE3, so the walk visits the entry itself,
 		// 0xB89768 -> 0xB89FB2), takes one copy (the take lowers the count, 0xB673A5) and stops (0xB67352); the entry
-		// stays worn with the rest, the mask and 3D are not touched.
+		// stays worn with the rest. StripHidden then unequips the rest (UnequipRest).
 		// `carried`: the object's total over all its entries, read under the same lock.
 		StripEntry MakeHandle(void* actor, const Piece& p, std::uint32_t& handle, std::uint32_t& total, std::uint32_t& carried)
 		{
@@ -124,6 +124,22 @@ namespace swl::strip
 				engine::g.makeItemHandle(&handle, game::At<std::uint32_t>(list, game::kList_OwnerHandle), index);
 			}
 			return found;
+		}
+
+		// Stacked, after its one copy was deleted (review finding 2): the rest of the stack is still worn, though it was
+		// hidden at death, and S5 from 7 after a cache rebuild (3.3) would draw it. Unequip it with the call and
+		// arguments the engine's own removal uses at 0xB67191 (and S9, Loot.cpp): the same Unequip 0x19A2780 the Found
+		// path goes through inside the removal, so the mask and 3D follow the same engine unequip path. No lock held
+		// (the unequip takes it itself, 0x19A2853). READ: its worker 0x19A66B0 re-equips other items only for the
+		// player (dil set at 0x19A67E7 only when the actor is [0x5E61438]; 0x19A68ED skips 0x19A68F3..0x19A6B37
+		// otherwise); its one other Equip (0x19A706B) is the skin path that follows every unequip, Found's included.
+		// It does not call Actor::RemoveItem, so S9 does not see it. Worn is per entry (flags & 7), so the whole rest
+		// leaves worn; if the entry merges with a later equal unworn one, the object's total is unchanged and the
+		// success test (total, pair worn) does not depend on which entry holds it.
+		void UnequipRest(void* actor, const Piece& p)
+		{
+			const engine::ObjectPair pair{ p.object, p.instance };  // instance referenced by the Piece
+			engine::g.unequip(*engine::g.equipManager, actor, &pair, nullptr, false, false, true, false, nullptr);
 		}
 	}
 
@@ -141,7 +157,7 @@ namespace swl::strip
 			const StripEntry made = MakeHandle(actor, p, handle, total, carried);
 			const bool       stacked = made == StripEntry::Stacked;
 			const bool       named = (made == StripEntry::Found || stacked) && handle != game::kNoHandle;
-			bool             gone = false;
+			bool             gone = false, unequipped = false;
 			if (named) {
 				RemoveRequest request;
 				request.object = p.object;
@@ -158,18 +174,26 @@ namespace swl::strip
 				if (void* const registry = *engine::g.handleRegistry; registry) {
 					engine::g.releaseItemHandle(registry, &handle);
 				}
-				// Gone: the object's total fell by exactly one, and nothing of the pair is worn any more (one copy) or the
-				// rest of the stack is still worn (stacked).
-				bool                wornAfter = !stacked;
-				const std::uint32_t left = CarriedNow(actor, p, wornAfter);
-				gone = left + 1 == carried && wornAfter == stacked;
+				// Gone: the object's total fell by exactly one, and nothing of the pair is worn any more. Stacked: the
+				// removal leaves the rest worn; only when it took exactly one copy is the rest unequipped, then the same
+				// test runs again (the rest stays carried, unworn, as loot).
+				bool          wornAfter = true;
+				std::uint32_t left = CarriedNow(actor, p, wornAfter);
+				if (stacked && left + 1 == carried && wornAfter) {
+					UnequipRest(actor, p);
+					unequipped = true;
+					left = CarriedNow(actor, p, wornAfter);
+				}
+				gone = left + 1 == carried && !wornAfter;
 			}
-			removed |= gone && !stacked ? p.bits : 0u;  // a stacked piece is still worn
+			removed |= gone ? p.bits : 0u;  // nothing of the pair is worn any more: every piece the body wears was shown
 			if (g_settings.logChecks) {
 				const std::uint32_t id = game::FormId(actor), item = game::FormId(p.object);
 				if (stacked && named) {
-					log::Line(gone ? "strip %08X item=%08X bit=%u one of %u copies (stacked spare kept)" :
-					                 "strip %08X item=%08X bit=%u one of %u copies FAILED: total did not fall by exactly one, or no longer worn",
+					log::Line(gone && unequipped ? "strip %08X item=%08X bit=%u one of %u copies deleted, the spare unequipped" :
+					          gone               ? "strip %08X item=%08X bit=%u one of %u copies deleted, the spare already unworn (no unequip)" :
+					          unequipped         ? "strip %08X item=%08X bit=%u one of %u copies deleted, FAILED: still worn after the unequip, or the total changed" :
+					                               "strip %08X item=%08X bit=%u one of %u copies FAILED: total did not fall by exactly one, not unequipped",
 						id, item, p.bits, total);
 				} else {
 					const char* why = made == StripEntry::NotWorn     ? " FAILED: no worn entry of it left, not removed" :

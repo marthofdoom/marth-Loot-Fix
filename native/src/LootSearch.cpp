@@ -62,7 +62,9 @@ namespace swl
 			}
 			index = i;
 			total = StackTotal(entry);
-			return earlier ? StripEntry::EarlierCopy : total != 1 ? StripEntry::Stacked : StripEntry::Found;
+			// A worn entry whose stacks sum to 0 holds nothing to delete: the removal would unequip it, take nothing and
+			// walk on to a later equal entry, possibly a never-worn spare (review finding 1). Counted as NotWorn.
+			return earlier ? StripEntry::EarlierCopy : total > 1 ? StripEntry::Stacked : total == 1 ? StripEntry::Found : StripEntry::NotWorn;
 		}
 		return StripEntry::NotWorn;
 	}

@@ -74,6 +74,7 @@ namespace swl::selftest
 		const void*   object = nullptr;
 		const void*   instance = nullptr;
 		std::uint32_t total = 0;      // stack total
+		std::uint32_t stacks = 0;     // the entry's stack count (kEntry_StackCount)
 		std::uint32_t worn = 0;       // flags & 7
 		std::uint32_t bits = 0;       // ARMO: worn-visibility keyword bits (1 suit, 2 helmet, 4 pack, 8 body, 0x10 head)
 		bool          listed = false; // IsItemShownInUI && LootableCount > 0 && !IsQuestItem (with listing)

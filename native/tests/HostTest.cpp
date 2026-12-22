@@ -173,6 +173,14 @@ static void TestSeats(const char* exePath, const char* libPath)
 			Check(bytesAt(0xB67152, { 0x72, 0x42 }) && bytesAt(0xB67AE3, { 0x45, 0x33, 0xC9 }) &&
 			          bytesAt(0xB89768, { 0x80, 0xBC, 0x24, 0x48, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x3C, 0x08, 0x00, 0x00 }) && callsAt(0xB89FBD, 0xB8F540),
 				"a count below the stack total skips the unequip (0xB67152); the handle walk visits the named entry itself, unsplit (0xB67AE3, 0xB89768, 0xB89FBD)");
+			// Fix round "stacked spare unequipped": the strip then unequips the rest of the stack with the same Unequip.
+			// Its worker 0x19A66B0 re-equips other items only for the player: dil is cleared at 0x19A66F1 (xor dil, dil),
+			// set at 0x19A67E7 (mov dil, 1) only after cmp r14, [0x5E61438] / jne at 0x19A67D7, and test dil, dil / je
+			// 0x19A6E1E at 0x19A68EA skips the re-equip loop (Equip at 0x19A6AF1) otherwise.
+			Check(callsAt(0x19A289F, 0x19A66B0) && bytesAt(0x19A66F1, { 0x40, 0x32, 0xFF }) &&
+			          bytesAt(0x19A67D7, { 0x4C, 0x3B, 0x35, 0x5A, 0xAC, 0x4B, 0x04, 0x75, 0x0A }) && bytesAt(0x19A67E7, { 0x40, 0xB7, 0x01 }) &&
+			          bytesAt(0x19A68EA, { 0x40, 0x84, 0xFF, 0x0F, 0x84, 0x2B, 0x05, 0x00, 0x00 }) && callsAt(0x19A6AF1, kSeats[kFn_Equip].At()),
+				"Unequip's worker re-equips other items only for the player (0x19A66F1, 0x19A67D7, 0x19A67E7, 0x19A68EA; Equip at 0x19A6AF1)");
 			Check(bytesAt(0xB6710D, { 0xF6, 0x42, 0x20, 0x07 }) && bytesAt(0xB6714C, { 0x48, 0x8B, 0x07, 0x39, 0x48, 0x1C }) &&
 			          bytesAt(0xB6717A, { 0x4C, 0x8B, 0xC3 }),
 				"the per-entry step unequips a worn entry when the count covers its stack, passing the entry itself (0xB6710D, 0xB6714F, 0xB6717A)");
@@ -770,7 +778,7 @@ static void TestLootSearch()
 		Inv two({ { suit, nullptr, { 2 }, 1, true } });
 		index = 99;
 		Check(FindStripEntry(two.list, suit, nullptr, index, total) == StripEntry::Stacked && index == 0 && total == 2,
-			"strip entry: worn entry holding 2: stacked, that entry (one copy is deleted, the rest stays worn)");
+			"strip entry: worn entry holding 2: stacked, that entry (one copy is deleted, then the rest is unequipped)");
 		Inv twoStacks({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1, 1 }, 2, true } });
 		index = 99;
 		Check(FindStripEntry(twoStacks.list, suit, nullptr, index, total) == StripEntry::Stacked && index == 1 && total == 2,
@@ -793,6 +801,14 @@ static void TestLootSearch()
 		Check(FindStripEntry(otherWorn.list, suit, nullptr, index, total) == StripEntry::NotWorn,
 			"strip entry: only another instance of the object is worn: nothing");
 		Check(FindStripEntry(nullptr, suit, nullptr, index, total) == StripEntry::NotWorn, "strip entry: no list: nothing");
+		// Review finding 1: a worn entry whose stacks sum to 0 is not Stacked (the removal would unequip it, take nothing
+		// and walk on to a later equal entry, possibly a never-worn spare).
+		Inv emptyWorn({ { suit, nullptr, { 0 }, 1, true }, { suit, nullptr, { 1 }, 1, false } });
+		Check(FindStripEntry(emptyWorn.list, suit, nullptr, index, total) == StripEntry::NotWorn && total == 0,
+			"strip entry: worn entry of one stack of 0 copies, a spare after it: nothing (not stacked)");
+		Inv noStacks({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 0 }, 0, true } });
+		Check(FindStripEntry(noStacks.list, suit, nullptr, index, total) == StripEntry::NotWorn && total == 0,
+			"strip entry: worn entry with no stacks: nothing (not stacked)");
 
 		bool pairWorn = false;
 		Check(CarriedOf(spareAfter.list, suit, nullptr, pairWorn) == 4 && pairWorn && CarriedOf(otherBefore.list, suit, instanceA, pairWorn) == 2 && !pairWorn,
@@ -804,6 +820,14 @@ static void TestLootSearch()
 		Inv spareTaken({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true }, { suit, nullptr, { 2 }, 1, false } });  // a spare left instead
 		Check(CarriedOf(spareAfter.list, suit, nullptr, wornBefore) == CarriedOf(spareTaken.list, suit, nullptr, pairWorn) + 1 && pairWorn,
 			"strip success: total down by one with the piece still worn is not a success (a spare went, not the piece)");
+		// Stacked (review finding 2): one copy deleted, then the rest unequipped; success = total down by one and nothing
+		// of the pair worn. Without the unequip the rest is still worn (hidden at death): not a success.
+		Inv stackUnequipped({ { suit, nullptr, { 1 }, 1, false } });
+		Inv stackStillWorn({ { suit, nullptr, { 1 }, 1, true } });
+		bool wornRest = true;
+		Check(CarriedOf(two.list, suit, nullptr, wornBefore) == CarriedOf(stackUnequipped.list, suit, nullptr, pairWorn) + 1 && wornBefore && !pairWorn &&
+		          CarriedOf(stackStillWorn.list, suit, nullptr, wornRest) + 1 == 2 && wornRest,
+			"strip success, stacked: one copy gone and the spare unworn is a success; the spare still worn is not (the unequip is needed)");
 	}
 }
 

@@ -15,7 +15,8 @@ An SFSE plugin for Starfield. Dead humans can be looted the way they could in ea
 - Gear is lootable only if you could see it. A human who dies with a suit, helmet or pack hidden
   (in a breathable interior the game hides suits; a helmet can be hidden under a hat) loses that hidden piece at death.
   It is deleted, not dropped. The body keeps the look it died with, and everything it showed can be taken.
-  If the body carried a spare copy of that piece in the same stack, only one copy is deleted and the spare stays as loot.
+  If the body carried a spare copy of that piece in the same stack, only one copy is deleted and the spare is
+  taken off the body and stays as ordinary loot.
 - A human who dies in a visible suit with no clothes gets one set of ordinary clothes, worn under the suit.
   The clothes depend on the suit: Crimson Fleet, mercenary or work clothes.
 - Non-playable items and quest items stay as in the base game. Theft and ownership work as in the base game.
