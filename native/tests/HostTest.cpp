@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -146,6 +147,27 @@ static void TestSeats(const char* exePath, const char* libPath)
 			"the per-entry removal step makes and releases the entry's stack handle with 0x63CF10 / 0x63D720 (0xB8F598, 0xB8F690)");
 		Check(callsAt(0xB67191, unequip) && image[0xB6721E] == 0x48 && image[0xB6721F] == 0x8B && image[0xB67220] == 0xCB,
 			"the per-entry step unequips (0xB67191) and goes on with the same entry pointer (mov rcx, rbx at 0xB6721E)");
+		// Simplification (strip by the worn entry): the strip names the still-worn entry and does not unequip first.
+		// The handle walk starts at index 0 (xor r15d, r15d at 0xB896C5), compares each entry (rcx = rbx at 0xB8974C)
+		// with the resolved one by 0x63F060, and loops while the visitor asks for more (cmp r14d, 1 / je 0xB896D0 at
+		// 0xB89F95). 0x63F060 compares the object first (mov rax, [rdx] / cmp [rcx], rax at 0x63F07F, 0x63F096) and of
+		// the flags only 0x20 (test al, 0x20 at 0x63F0AB): an earlier entry of another object is never taken, and the
+		// worn bits do not tell entries apart. The per-entry step tests worn (test byte [rdx+0x20], 7 at 0xB6710D),
+		// compares the request count with the stack total (cmp [rax+0x1C], ecx at 0xB6714F) and passes the entry
+		// itself (mov r8, rbx at 0xB6717A) to Unequip.
+		{
+			const auto bytesAt = [&](std::uint32_t rva, std::initializer_list<std::uint8_t> b) {
+				return rva + b.size() <= imageSize && std::memcmp(image.data() + rva, b.begin(), b.size()) == 0;
+			};
+			Check(bytesAt(0xB896C5, { 0x45, 0x33, 0xFF }) && bytesAt(0xB8974C, { 0x48, 0x8B, 0xCB }) &&
+			          bytesAt(0xB89F95, { 0x41, 0x83, 0xFE, 0x01, 0x0F, 0x84, 0x31, 0xF7, 0xFF, 0xFF }),
+				"removal by handle walks the list from index 0, each entry against the resolved one by 0x63F060 (0xB896C5, 0xB8974C, 0xB89F95)");
+			Check(bytesAt(0x63F07F, { 0x48, 0x8B, 0x02 }) && bytesAt(0x63F096, { 0x48, 0x39, 0x01 }) && bytesAt(0x63F0AB, { 0xA8, 0x20 }),
+				"0x63F060 compares the object first and of the entry flags only 0x20, not the worn bits (0x63F096, 0x63F0AB)");
+			Check(bytesAt(0xB6710D, { 0xF6, 0x42, 0x20, 0x07 }) && bytesAt(0xB6714C, { 0x48, 0x8B, 0x07, 0x39, 0x48, 0x1C }) &&
+			          bytesAt(0xB6717A, { 0x4C, 0x8B, 0xC3 }),
+				"the per-entry step unequips a worn entry when the count covers its stack, passing the entry itself (0xB6710D, 0xB6714F, 0xB6717A)");
+		}
 
 		// Fix round 3, finding 5/6: the mask function returns 0 only when it has no 3D. Past the dead early-out it asks
 		// vfunc +0x560 (the 3D) and, when that is null (cmp [rax], r12 / je at 0x18E56CD), clears dil and returns r15d,
@@ -583,144 +605,46 @@ static void TestLootSearch()
 	Check(FindLeavingWorn(nullptr, Req(gun, nullptr, 9, 3).bytes, nullptr) == nullptr && FindLeavingWorn(stack.list, nullptr, nullptr) == nullptr,
 		"S9 search: no list or no request: nothing");
 
-	// Fix round 3, finding 3: the strip's handle entry. After the unequip, with a never-worn equal spare earlier in the
-	// list, the handle may only be made once the piece is no longer worn.
+	// The strip's handle entry (simplification: strip by the worn entry). Nothing is unequipped first: the piece's own
+	// entry is the worn one of the pair. The fake has no extras; "differing" spares stand for entries the engine's
+	// equality (0x63F060) tells apart, which this search cannot see, so an earlier entry of the object is refused either way.
 	{
-		std::uint32_t index = 99;
-		Inv took({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });  // spare, then the unequipped piece
-		Check(FindStripEntry(took.list, suit, nullptr, 1, index) == StripEntry::NoEntry,
-			"strip entry: unequip took, two unworn entries of the pair, no mark: nothing (fix round 6: the piece's own entry is not known)");
-		Inv stuck({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });  // spare, then the piece still worn
-		Check(FindStripEntry(stuck.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
-			"strip entry: unequip did not take and an equal spare is earlier: refused (the removal would delete the spare)");
-		Inv stuck2({ { suit, nullptr, { 1 }, 1, true }, { suit, instanceA, { 1 }, 1, false } });
-		Check(FindStripEntry(stuck2.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
-			"strip entry: still worn and any other entry of the object: refused");
+		std::uint32_t index = 99, total = 99;
 		Inv alone({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
-		Check(FindStripEntry(alone.list, suit, nullptr, 1, index) == StripEntry::Found && index == 1,
-			"strip entry: still worn but the only entry of its object: the removal's own step takes it off (0xB67191)");
-		Inv countOff({ { suit, nullptr, { 0 }, 1, false } });
-		Check(FindStripEntry(countOff.list, suit, nullptr, 1, index) == StripEntry::NoEntry, "strip entry: no entry of the pair holding the piece's count: nothing");
-		Check(FindStripEntry(alone.list, suit, nullptr, 0, index) == StripEntry::NoEntry, "strip entry: count 0: nothing");
-
-		// Fix round 4, finding 1: a worn entry holding two copies. One copy (the worn one) is removed, never the stack.
-		Inv twoTook({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, false } });  // unequip took: the entry is unworn
-		Check(FindStripEntry(twoTook.list, suit, nullptr, 1, index) == StripEntry::Found && index == 1,
-			"strip entry: worn entry of 2, unequip took: that entry, one copy taken from it");
-		Inv twoStuck({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, true } });  // unequip did not take
-		Check(FindStripEntry(twoStuck.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
-			"strip entry: worn entry of 2, unequip did not take, only entry of its object: refused (the removal's own unequip would take the stack off)");
+		Check(FindStripEntry(alone.list, suit, nullptr, index, total) == StripEntry::Found && index == 1 && total == 1,
+			"strip entry: worn entry of 1, nothing of the object before it: that entry");
+		Inv two({ { suit, nullptr, { 2 }, 1, true } });
+		Check(FindStripEntry(two.list, suit, nullptr, index, total) == StripEntry::WornStack && total == 2,
+			"strip entry: worn entry holding 2: refused (removing one copy would not take it off)");
 		Inv twoStacks({ { suit, nullptr, { 1, 1 }, 2, true } });
-		Check(FindStripEntry(twoStacks.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
-			"strip entry: worn entry of two stacks of 1, still worn: refused");
-		Inv merged({ { suit, nullptr, { 2 }, 1, false } });  // the unequipped piece merged with an equal never-worn spare
-		Check(FindStripEntry(merged.list, suit, nullptr, 1, index) == StripEntry::Found && index == 0,
-			"strip entry: the unequipped piece merged with an equal spare (same object and instance): one copy of the merged entry, not refused");
-		Inv mergedPlus({ { suit, instanceA, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, false } });
-		Check(FindStripEntry(mergedPlus.list, suit, nullptr, 1, index) == StripEntry::Found && index == 1,
-			"strip entry: merged entry with another instance of the object carried, nothing worn: the pair's entry");
-		Inv preferUnworn({ { suit, nullptr, { 1 }, 1, true }, { suit, nullptr, { 2 }, 1, false } });
-		Check(FindStripEntry(preferUnworn.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
-			"strip entry: a worn entry of the pair and another entry of the object: refused even when an unworn one holds enough");
-		Check(FindStripEntry(nullptr, suit, nullptr, 1, index) == StripEntry::NoEntry, "strip entry: no list: nothing");
+		Check(FindStripEntry(twoStacks.list, suit, nullptr, index, total) == StripEntry::WornStack && total == 2,
+			"strip entry: worn entry of two stacks of 1: refused");
+		Inv spareBefore({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
+		Check(FindStripEntry(spareBefore.list, suit, nullptr, index, total) == StripEntry::EarlierCopy && index == 1,
+			"strip entry: an unworn spare of the pair before the worn entry, equal or not: refused (the walk would take an equal spare first)");
+		Inv otherBefore({ { suit, instanceA, { 1 }, 1, false }, { suit, instanceB, { 1 }, 1, true } });
+		Check(FindStripEntry(otherBefore.list, suit, instanceB, index, total) == StripEntry::EarlierCopy,
+			"strip entry: another instance of the object before the worn entry: refused (0x63F060 compares instance data, not the pointer)");
+		Inv spareAfter({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true }, { suit, nullptr, { 3 }, 1, false } });
+		Check(FindStripEntry(spareAfter.list, suit, nullptr, index, total) == StripEntry::Found && index == 1,
+			"strip entry: spares of the object after the worn entry: the worn entry (the walk reaches it first)");
+		Inv notWorn({ { suit, nullptr, { 1 }, 1, false }, { gun, nullptr, { 1 }, 1, true } });
+		Check(FindStripEntry(notWorn.list, suit, nullptr, index, total) == StripEntry::NotWorn, "strip entry: no worn entry of the pair: nothing");
+		Inv otherWorn({ { suit, instanceA, { 1 }, 1, true } });
+		Check(FindStripEntry(otherWorn.list, suit, nullptr, index, total) == StripEntry::NotWorn,
+			"strip entry: only another instance of the object is worn: nothing");
+		Check(FindStripEntry(nullptr, suit, nullptr, index, total) == StripEntry::NotWorn, "strip entry: no list: nothing");
 
-		// Fix round 5, finding 1: the entry that held the worn piece is named, not the first of the pair. The fake has
-		// no extras; "differing" spares stand for entries the engine's equality test (0x63F060) tells apart, which this
-		// search cannot see, so only the index named matters.
-		const auto unequip = [](Inv& v, std::size_t i) { game::Put<std::uint32_t>(v.Entry(i), game::kEntry_Flags, 0u); };
-		{
-			Inv      later({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });  // spare (other extras), piece
-			WornMark mark;
-			Check(MarkWorn(later.list, suit, nullptr, mark) && mark.index == 1, "strip mark: the worn entry of the pair");
-			unequip(later, 1);
-			Check(FindStripEntry(later.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 1,
-				"strip entry: spare earlier with other extras, piece later: the piece's own entry, not the spare");
-			Check(FindStripEntry(later.list, suit, nullptr, 1, index) == StripEntry::NoEntry,
-				"strip entry: without a mark, two entries of the pair: nothing, never the first one (fix round 6)");
-		}
-		{
-			Inv      equal({ { suit, nullptr, { 1 }, 1, false }, { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
-			WornMark mark;
-			MarkWorn(equal.list, suit, nullptr, mark);
-			unequip(equal, 2);
-			Check(FindStripEntry(equal.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 2,
-				"strip entry: equal spare earlier: the piece's entry is named (the engine may take the equal spare: the same item)");
-		}
-		{
-			Inv      before({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
-			WornMark mark;
-			MarkWorn(before.list, suit, nullptr, mark);
-			Inv merged2({ { suit, nullptr, { 2 }, 1, false } });  // the piece's entry merged into the equal spare's
-			Check(FindStripEntry(merged2.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 0,
-				"strip entry: piece merged away (new array, stacks not found), the pair's single entry: that entry");
-			Inv moved({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });  // array moved, piece now 2nd
-			game::Put<void*>(moved.Entry(1), game::kEntry_Stacks, const_cast<void*>(mark.stacks));
-			Check(FindStripEntry(moved.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 1,
-				"strip entry: list moved: the entry holding the piece's stacks array");
-			Inv shifted({ { gun, nullptr, { 1 }, 1, false } });  // same array and count but another object at the index
-			WornMark stale = mark;
-			stale.items = shifted.entries.data();
-			stale.listCount = 1;
-			stale.index = 0;
-			Check(FindStripEntry(shifted.list, suit, nullptr, 1, index, &stale) == StripEntry::NoEntry,
-				"strip entry: the marked index now holds another object, no entry of the pair: nothing");
-			// Fix round 6: the marked index holds another object and the pair has entries elsewhere. The mark is lost.
-			Inv shifted1({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });
-			stale.items = shifted1.entries.data();
-			stale.listCount = 2;
-			index = 99;
-			Check(FindStripEntry(shifted1.list, suit, nullptr, 1, index, &stale) == StripEntry::Found && index == 1,
-				"strip entry: marked index now another object, the pair's single entry elsewhere: that entry (fallback)");
-			Inv shifted2({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });
-			stale.items = shifted2.entries.data();
-			stale.listCount = 3;
-			Check(FindStripEntry(shifted2.list, suit, nullptr, 1, index, &stale) == StripEntry::NoEntry,
-				"strip entry: marked index now another object, two entries of the pair elsewhere: nothing, never the first");
-		}
-		{
-			// Fix round 6, finding 1: [spareA (other extras), spareB (equal to the piece), piece]. The piece merges into
-			// spareB after the unequip, so its entry is not found again; naming the first unworn entry would delete spareA.
-			Inv      three({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
-			WornMark mark;
-			Check(MarkWorn(three.list, suit, nullptr, mark) && mark.index == 2, "strip mark: three entries, the worn one last");
-			Inv mergedThree({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, false } });  // the piece merged into spareB
-			Check(FindStripEntry(mergedThree.list, suit, nullptr, 1, index, &mark) == StripEntry::NoEntry,
-				"strip entry: piece merged into an equal spare beside a spare with other extras: nothing (spareA never deleted)");
-			Check(FindStripEntry(mergedThree.list, suit, nullptr, 1, index) == StripEntry::NoEntry,
-				"strip entry: the same with no mark: nothing");
-		}
-		{
-			Inv      stuckMark({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
-			WornMark mark;
-			MarkWorn(stuckMark.list, suit, nullptr, mark);
-			Check(FindStripEntry(stuckMark.list, suit, nullptr, 1, index, &mark) == StripEntry::StillWorn,
-				"strip entry: marked entry still worn with a spare: refused, as without a mark");
-			Inv aloneMark({ { suit, nullptr, { 1 }, 1, true } });
-			MarkWorn(aloneMark.list, suit, nullptr, mark);
-			Check(FindStripEntry(aloneMark.list, suit, nullptr, 1, index, &mark) == StripEntry::Found && index == 0,
-				"strip entry: marked entry still worn, only entry of its object: the old rule (the removal's step takes it off)");
-			Inv emptied({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 0 }, 1, true } });
-			MarkWorn(emptied.list, suit, nullptr, mark);
-			unequip(emptied, 1);
-			Check(FindStripEntry(emptied.list, suit, nullptr, 1, index, &mark) == StripEntry::NoEntry,
-				"strip entry: the piece's entry found again holding none: nothing, never the spare in its place");
-			Check(!MarkWorn(emptied.list, suit, nullptr, mark) && !mark.set, "strip mark: nothing of the pair worn: not set");
-		}
-
-		bool pairWorn = true;
-		Check(CarriedOf(took.list, suit, nullptr, pairWorn) == 2 && !pairWorn && CarriedOf(stuck.list, suit, nullptr, pairWorn) == 2 && pairWorn &&
-		          CarriedOf(stuck2.list, suit, instanceA, pairWorn) == 2 && !pairWorn,
+		bool pairWorn = false;
+		Check(CarriedOf(spareAfter.list, suit, nullptr, pairWorn) == 4 && pairWorn && CarriedOf(otherBefore.list, suit, instanceA, pairWorn) == 2 && !pairWorn,
 			"strip success: the object's total over every instance, and whether the pair itself is still worn");
-		Inv spareGone({ { suit, nullptr, { 1 }, 1, true } });  // what a removal that took the spare in place of the worn piece leaves
-		Check(CarriedOf(spareGone.list, suit, nullptr, pairWorn) + 1 == 2 && pairWorn,
-			"strip success: a total that fell by one with the piece still worn is not a success (the spare went, not the piece)");
-		// After a removal of 1 from twoTook: one copy left, unworn -> success (total 2 -> 1, exactly one).
-		Inv twoAfter({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });
-		Check(CarriedOf(twoAfter.list, suit, nullptr, pairWorn) + 1 == CarriedOf(twoTook.list, suit, nullptr, pairWorn) && !pairWorn,
-			"strip success: worn entry of 2, one copy removed, the never-worn copy stays");
-		Inv twoAllGone({ { gun, nullptr, { 1 }, 1, false } });
-		Check(CarriedOf(twoAllGone.list, suit, nullptr, pairWorn) + 1 != CarriedOf(twoTook.list, suit, nullptr, pairWorn),
-			"strip success: a removal that took both copies is not counted a success (the total must fall by exactly one)");
+		Inv removed({ { gun, nullptr, { 1 }, 1, false } });  // alone after the removal
+		bool wornBefore = false;
+		Check(CarriedOf(alone.list, suit, nullptr, wornBefore) == CarriedOf(removed.list, suit, nullptr, pairWorn) + 1 && wornBefore && !pairWorn,
+			"strip success: the worn entry gone, the total down by one");
+		Inv spareTaken({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true }, { suit, nullptr, { 2 }, 1, false } });  // a spare left instead
+		Check(CarriedOf(spareAfter.list, suit, nullptr, wornBefore) == CarriedOf(spareTaken.list, suit, nullptr, pairWorn) + 1 && pairWorn,
+			"strip success: total down by one with the piece still worn is not a success (a spare went, not the piece)");
 	}
 }
 

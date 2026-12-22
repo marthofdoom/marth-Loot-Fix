@@ -1,0 +1,751 @@
+# marth Loot Fix: dev-build self-test plan (tier A)
+
+Plan only, 2026-12-21. No code yet. Game: Starfield.exe 1.16.244.0.
+Ids are from `versionlib-1-16-244-0.bin`. Every address is an RVA.
+Mod code read at commit 541f012 (fix round 5).
+Model: the dev self-test of the owner's follower mod (shape only, no code copied).
+
+Why: engine behaviour is settled by reading the exe and by runtime
+observation through logs or a self-test. Never by looking at the screen.
+The self-test stages its own situations, drives real engine calls,
+reads engine state, and writes one PASS/FAIL table to the log, unattended.
+
+Marks, as in `PLAN-V1.md`:
+
+- **READ**: read in the disassembly of this exe for this plan.
+- **DATA**: read from Starfield.esm.
+- **OBSERVED**: seen in an earlier game run (probe runs, game run 1).
+- **INFERRED**: a conclusion not proven by the above.
+
+---
+
+## 0. Findings made while planning (read these first)
+
+1. **READ** Item 11.18 of PLAN-V1 is settled without a run.
+   Actor vtable slot +0x558 is 0xB21650 (id 63114). Its whole body is
+   `call [vtable+0x560]` with the same arguments (0xB21656 to 0xB2165C).
+   Slot +0x560 is 0xB3C1C0 (id 63279). Both name the same 3D.
+2. **READ** NPC looters do remove through the reference's RemoveItem.
+   The loot visitor 0xB613D0 (id 63549) is called from 0xB60E50 (id 63548)
+   at 0xB60FF7. The same function calls vfunc +0x458 at 0xB612F8.
+   Actor vtable +0x458 is 0x19480B0 (seat S9). 0xB60E50 is called six
+   times from 0x194C0E0 (id 101169). **INFERRED**: the receiver at
+   0xB612F8 is the looted reference (not traced to its register load).
+3. **DATA + READ** A suit can be hidden on a living actor anywhere.
+   No breathable interior is needed. See 4.4.
+4. **READ** The sell-price function 0xD834A0 has **no item argument**.
+   The optional sell-price ESM probably cannot tell a suit from a gun.
+   See section 8. This needs a planning decision before the ESM ships.
+5. **DATA** `QASmoke` (CELL 0x002BE3A9) has the interior flag set
+   (DATA flags 0x0001). It is an interior cell.
+6. **READ** A save and a load can be driven from inside the DLL
+   (console line executor, 3.2). The run stays in one process and one
+   phase. No marker file is needed.
+
+---
+
+## 1. Shape
+
+- CMake option `LOOTFIX_DEV_SELFTEST`, OFF by default.
+  ON adds `native/selftest/*.cpp` and defines `LOOTFIX_DEV_SELFTEST=1`.
+- All self-test code lives in `native/selftest/`, namespace
+  `swl::selftest`. One header, `selftest/SelfTest.h`, is the only one
+  the plugin sources may include, and only inside `#ifdef`.
+- Wiring in the plugin sources, each inside
+  `#ifdef LOOTFIX_DEV_SELFTEST` (nothing outside the guards changes):
+
+| Where | Call | Purpose |
+|---|---|---|
+| `Main.cpp`, `SFSEPlugin_Load`, after `VerifyAll(false)` | `selftest::VerifySeats(library, image)` | checks the table of 3.1 while the address library is still in memory |
+| `Main.cpp`, `ReadSettings` | `selftest::ReadIni(folder)`; if a run is asked for, `g_settings.logChecks = true` | trigger (2.1); the run needs the check lines |
+| `Main.cpp`, end of `OnDataLoaded` (after READY or after `Loud`) | `selftest::OnDataLoaded(installed)` | resolve addresses; arm the run |
+| `Main.cpp`, `FrameTask::Run`, last line | `selftest::Tick()` | one step per frame, after the mod's own jobs |
+| `Log.cpp`, `Line`, after the line is formatted | `selftest::OnLogLine(text)` | the runner sees the mod's own lines without reading the file |
+| `Strip.cpp`, after `loot::g_removeItem(...)` | `selftest::NoteStripRemoval(actorId, formId, outHandle)` | the strip's out handle (section 5, "no world reference") |
+| `Version.h` | version text gets `-dev-selftest` | the first log line shows the build kind |
+
+- Optional stage ST-D (4.12) adds one pass-through entry probe. It is
+  the only patch the self-test ever writes, and it is off by default.
+- Files: `SelfTest.h` (entry points, empty inlines when OFF),
+  `SelfTest_internal.h`, `Seats.cpp` (table of 3.1), `EngineCalls.cpp`
+  (wrappers of section 3), `Fixtures.cpp` (spawn, registry, cleanup),
+  `Record.cpp` (rows, facts, summary), `Runner.cpp` (state machine,
+  watchdog), `Tests.cpp` (the tests of section 6).
+- **Release build is free of it.** Checks, all in `build.sh`:
+  1. The release configure never sets the option. The source list of
+     the release target is unchanged.
+  2. Every plugin source, preprocessed without the define, with line
+     markers and blank lines removed, equals the same output from the
+     commit before the self-test. This proves the release translation
+     units are unchanged token for token.
+  3. `strings` of the release DLL holds no `selftest` (any case).
+  4. Imports of the release DLL stay KERNEL32, SHELL32, ole32.
+- Dev build: `LOOTFIX_DEV_SELFTEST=1 native/build.sh` builds into a
+  second folder (`build/msvc-dev`). HostTest always compiles
+  `selftest/Seats.cpp` and verifies its table against the exe, so a
+  wrong id, RVA or byte fails the build. LoadTest runs on the release
+  DLL only. The include guard in `build.sh` learns the new header names.
+- A dev DLL with no trigger file behaves exactly like the release DLL
+  (plus one log line that names the build).
+
+---
+
+## 2. Trigger and safety
+
+### 2.1 Trigger
+
+- File `Data/SFSE/Plugins/marthLootFix.selftest.ini`, read only by the
+  dev build. The shipped INI is not touched and gets no new key.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `bRun` | 0 | 1: run once per game process |
+| `iStartFrames` | 600 | frames the player must be in the world first |
+| `sHomeCell` | `QASmoke` | cell the run happens in and returns to |
+| `sAwayCell` | `CityNewAtlantisLodgeInt` | cell used for the cell-leave test |
+| `sTests` | (all) | comma list of test ids, for a partial run |
+| `bProbeProcessFree` | 0 | 1: install the ST-D probe (4.12) |
+
+- Start condition, checked each frame in `Tick`: the mod is installed;
+  the player has a process and a parent cell (`+0x228`, `+0xB0`, the
+  test `SellPerk.cpp` uses) for `iStartFrames` frames in a row.
+- **OBSERVED**: the test profile starts a new game with `coc QASmoke`.
+  So one launch with the dev DLL and the file is the whole procedure.
+- A console command or key as trigger was rejected: input automation
+  is unreliable (**OBSERVED**) and the run must be unattended.
+- The run does not start again after its own load (state is in memory).
+
+### 2.2 Safety
+
+- The registry: form ids of references the run created. A reference
+  enters it only from the engine's "last created" list right after the
+  run's own `placeatme` (4.1). Ids must be 0xFF000000 or above.
+- Before every command or engine call on an actor, the id is looked up
+  again (`LookupFormByID`), must be in the registry, must be form type
+  0x4B and must not be the player. Otherwise the step is INVALID.
+- No pointer to a game object is kept across frames. Ids only, as the
+  mod's own jobs do.
+- World-wide effects, all undone by one exit path (`Finish`), which
+  also runs on abort and on the watchdog:
+
+| Effect | Why | Undo |
+|---|---|---|
+| `tgm`, `tcai`, `tdetect` toggled once | spawned pirates are hostile; nobody plays | toggled once more |
+| console selection (`prid`) | targets commands | `prid 00000014` |
+| player moved (`coc`) | cell-leave test | `coc <sHomeCell>` |
+| items taken into the player's inventory | loot route under test | `player.removeitem <form> <n>` per taken item |
+| one save named `lootfix_selftest` | save and load test | overwritten by the next run |
+| two fields of one condition form (last resort only, 4.4) | hide a suit | the two old values written back |
+| spawned actors | fixtures | `prid`, `disable`, `markfordelete` each |
+
+- **INFERRED**: the three toggles are session state, not saved, and
+  off at a new game. If the game dies mid-run they are gone with it.
+- Dev build only. The save it writes is never meant to be kept.
+
+---
+
+## 3. Engine access added for the self-test
+
+All through addresses verified like the mod's seat table: id, RVA,
+first bytes. Nothing here is written to, except the ST-D probe.
+
+### 3.1 Table
+
+| Name | id | RVA | First bytes | Signature |
+|---|---|---|---|---|
+| ExecuteConsoleLine | 113576 | 0x1EA1E10 | `48 89 54 24 10 4C 89 44` | `void (void* console, const char* format, ...)` |
+| LookupRefHandle | 139363 | 0x28CCC40 | `48 89 5C 24 08 48 89 6C` | `void (void* registry, u32 handle, Functor* f)` |
+| LootableCount | 96190 | 0x1732350 | `48 89 5C 24 10 55 56 57` | `u32 (const Entry* item, const u32* ownerHandle)` |
+| IsItemShownInUI | 96189 | 0x17321A0 | `48 89 5C 24 10 48 89 6C` | `bool (const Entry* item)` |
+| IsQuestItem | 48520 | 0x63FAF0 | `48 83 EC 28 8B 41 10 85` | `bool (const Entry* item)` |
+| TradePrice | 69504 | 0xD834A0 | `48 89 5C 24 18 55 56 57` | `float (u32 sellerHandle, u32 buyerHandle, i32 value)` |
+| ProcessFree (ST-D probe only) | 101038 | 0x1936490 | `48 89 5C 24 20 55 56 57` | `void (Actor*)` |
+
+| Data | id | RVA | Holds |
+|---|---|---|---|
+| console object pointer | 938528 | 0x61E26B0 | `void*` |
+| reference handle registry pointer | 883285 | 0x5E60380 | `void*` |
+| last-created list: count | 896581 | 0x5EB0D10 | `u32` |
+| last-created list: handles | 896583 | 0x5EB0D18 | `u32*` |
+| main thread id | 923104 | 0x5F43DC8 | `u32` |
+| player handle | 883592 | 0x5E7171C | `u32` |
+| sell multiplier value | 908999 | 0x5EF7070 | `float` |
+
+Already in the mod's table and reused: `Actor::RemoveItem` entry
+0x19480B0 (seat S9; called at its entry, so S9 runs), MakeItemHandle,
+ReleaseItemHandle, the inventory lock, LookupFormByID, FindPerk,
+the player pointer, the keyword slots, the item-handle registry.
+
+Offset added: reference handle `u32` at `+0x24` (**READ** 0x2B7074,
+0xC2191A, 0x19364D0).
+
+### 3.2 The console line executor (the main driver)
+
+- **READ** 0x1EA1E10 formats its arguments into a string, then compiles
+  and runs it as a console line.
+- **READ** the vanilla Papyrus native `Debug.ExecuteConsole`
+  (0x20034E0, id 117306, registered by name in 0x2004940) is nothing
+  but a tail jump into it with `rcx = *0x61E26B0`, `rdx = the text`
+  (0x20034FE to 0x200350C). So it is callable with no console menu.
+- Call it as `(console, "%s", line)`. It is printf-style: a `%` in the
+  line itself would be read as a format.
+- Every command the run uses is in the game's command tables
+  (**READ**, tables built by 0xBFD90 and 0xB2160):
+
+| Command | Handler | **OBSERVED** typed by hand before |
+|---|---|---|
+| `PlaceAtMe` | 0xC299D0 | yes (`player.placeatme 5432b 1`) |
+| `PickRefByID` / `prid` | 0xC673B0 | yes |
+| `kill` | 0xC217B0 | yes (`killall`) |
+| `resurrect` | 0xC22190 | no |
+| `EquipItem`, `UnequipItem` | 0xC3B320, 0xC3C070 | yes |
+| `AddItem`, `RemoveItem` | 0xC1DD60, 0xC1E640 | no |
+| `SetAV` | 0xC56F00 | no |
+| `SetUnconscious` | 0xC3CAC0 | no |
+| `ForceBleedout` / `fbo` | 0xC7F770 | no |
+| `UnequipAll` | 0xC3BFF0 | yes |
+| `CenterOnCell` / `coc` | 0xC68810 | yes |
+| `SaveGame` / `save`, `LoadGame` / `load` | 0xC69D40, 0xC6A450 | yes |
+| `Disable`, `MarkForDelete` | 0xC28C50, 0xC43900 | no |
+| `tgm`, `tcai`, `tdetect` | 0xC6B780, 0xC65C40, 0xC65530 | no |
+
+- Commands on an actor are two lines: `prid <id>` then the command.
+  **READ**: `prid` stores the selection at once (0x1EA666A).
+- **INFERRED**: `save`, `load` and `coc` work from the frame task as
+  they do when typed. The run detects the outcome by state (4.10,
+  4.11) and marks the test INVALID on a timeout.
+
+### 3.3 Handle to reference
+
+- **READ** 0x28CCC40: slot = `handle & [registry+0x68]`; entries of 16
+  bytes at `[registry+0x50]`; under the registry's lock it calls
+  `f->vtable[2](f, object, handle)` when the slot matches (0x28CCCB2).
+- The engine's own functor (0x2B7070) accepts the object when
+  `[object+0x24] == handle` and its reference count is not zero.
+- The self-test passes its own functor (a static three-slot table,
+  only slot 2 is called). Inside the callback it makes the same two
+  tests and copies the form id (`+0x28`) and form type (`+0x2E`).
+  No reference is taken, no pointer leaves the callback.
+
+### 3.4 Thread
+
+- **READ** the kill function 0x18BEAE0 acts at once only when
+  `GetCurrentThreadId()` equals `*0x5F43DC8` (0x18BEC4C to 0x18BEC58);
+  otherwise it queues the kill.
+- Preflight: `Tick` compares its own thread id with that global.
+  Not equal: the run stops with one FAIL row. This also settles that
+  SFSE's task interface runs on the main thread.
+
+---
+
+## 4. Driving each situation
+
+### 4.1 Spawn
+
+1. `player.placeatme <base> 1`.
+2. **READ** the engine keeps the handles of the references the last
+   `placeatme` made: 0xC2B3B0 (id 65987) clears the list at entry
+   (0xC2B431 to 0xC2B456) and appends each new one (0xC2C833);
+   `PickLastRef` (0xC67530) reads the last one
+   as `handles[count-1]` (0xC6753F to 0xC67591).
+3. Require count == 1. Resolve the handle (3.3). Require an actor with
+   an id of 0xFF000000 or above. Enter it in the registry.
+4. Anything else: INVALID, and nothing is touched.
+
+Base forms (**DATA**): suited pirate `LvlCrimsonFleet_Officer` 0x5432B
+(**OBSERVED** in the earlier runs); civilian `LvlCitizen_UC` 0x1591EA;
+guard `LvlCitizen_UC_BECrew_Security` 0xBDA71.
+Items: clothes `Clothes_Miner_Jumpsuit` 0x1D1D7; hat
+`Clothes_Matteo_Hat` 0x30B4B (carries `ArmorTypeApparelHead`).
+
+A direct call of 0xC2B3B0 was rejected: ten arguments, four of unknown
+meaning. The console line is the route already seen working.
+
+### 4.2 Ready (3D and mask)
+
+- Ready = the actor has a process and a cached mask that is not 0,
+  for 30 frames in a row. **READ**: a writer stores the mask
+  function's result, and that result is 0 without 3D (PLAN-V1 3.3).
+- Timeout 600 frames: INVALID.
+
+### 4.3 Kill
+
+- `prid <id>`, `kill`. No killer argument, so no crime (**READ**
+  0xC218D8: the killer handle stored at `actor+0x29C` is the null one).
+- **READ** the handler ends in 0x18BEAE0 `(*0x5E71728, actor, 0.0, ..)`,
+  which on the main thread runs the kill inside the call (3.4). So the
+  death drop and seat S7 run inside `Tick`, after the mod's jobs of
+  that frame. The clothes job sees the death on the next frame.
+- This is the route `kill` and `killall` typed by hand take.
+- Not covered: death by weapon damage (ragdoll, longer dying tail).
+
+### 4.4 A suit hidden at death
+
+**DATA** the mask function's five condition forms are default objects.
+`ActorShouldShowSpacesuit` (CNDF 0x194ABF) is:
+
+```
+race allows suits
+AND GetActorValue(ActorShouldForceHideSpacesuit_AV 0xB120E) != 1
+AND wears a spacesuit body
+AND ( wears no apparel
+      OR ActorShouldShowSpacesuitGameplay   (not breathable, zero g, hazard)
+      OR ActorShouldShowSpacesuitCosmetic
+      OR the location has LocTypeShowSpacesuit )
+```
+
+`ActorShouldShowSpacesuitHelmet` (CNDF 0xBEA53) needs
+`GetActorValue(ActorShouldForceHideSpacesuitHelmet_AV 0xB120D) == 0`.
+
+So:
+
+- A suited pirate with no clothes always shows the suit ("wears no
+  apparel"). That is why R4b asked for a suit over own clothes.
+- Route "place": give the living actor clothes (`additem`, then
+  `equipitem`). In a breathable place the suit bit clears by itself.
+- Route "av": `setav ActorShouldForceHideSpacesuit_AV 1` on that actor.
+  Works anywhere, on one actor only.
+- `fcff` (`ForceConditionFormFalse`) is **not** a route. **READ**: its
+  handler 0x2B75D0 is `mov al, 1; ret`. The command is a stub here.
+- Route "force" (last resort): what that command was for. **READ**:
+  the mask function reads a forced value from the condition form
+  itself: `u32[form+0x58]` = 2 means "use `u8[form+0x5C]`", 1 means
+  the same once and then resets to 0 (0x18E6318 to 0x18E633A). The
+  self-test would write 2 and 0 into CNDF 0x194ABF, for everyone,
+  and write the old values back in `Finish`. It writes engine data;
+  the reviewer may strike it. Without it step 3 below is INVALID.
+
+The wording of the conditions above ("wears", "race allows", "the
+location has") is **INFERRED** from the forms they name (keywords
+`ArmorTypeSpacesuitBody` 0x23C7C0, `InventoryCategoryApparel`
+0x1F0A14, `LocTypeShowSpacesuit` 0x1B6A8) and the usual OR grouping
+of condition lists. The two actor-value tests are function 14,
+`GetActorValue`. T05 measures the result, so a wrong reading shows as
+INVALID staging, not as a wrong verdict.
+
+Staging, in this order, each step followed by a poll of the cache:
+
+1. Equip clothes. Poll 120 frames for `cache & 7 == 0`. Yes: route is
+   "place" (this also says the home cell hides suits).
+2. Else `setav`. Poll 60 frames (does the value alone refresh the
+   mask?). Else `unequipitem` and `equipitem` the clothes: the equip
+   core is a writer (**READ** 0x19A2386 to 0x19A23DC). Poll 120.
+3. Else route "force", with the same nudge. Else INVALID.
+
+The row names the route. **INFERRED**: the strip does not care why the
+bits are clear; it reads the mask only. The "place" route is the real
+case, the other two reach the same mask through the same function.
+
+Helmet hidden with the suit shown: `setav
+ActorShouldForceHideSpacesuitHelmet_AV 1`, same nudge, require
+mask 0x15 (suit, pack, head).
+
+### 4.5 Taking, as quick loot does
+
+**READ** quick-loot take, 0x147D346 to 0x147D592:
+
+- count = `LootableCount(item, &ownerHandle)` (0x147D357);
+- request (0x40 bytes): stack handle at `+0x18`, count at `+0x1C`,
+  reason 0x2A at `+0x20`, destination = the player at `+0x28`, zero
+  after that (0x147D388 to 0x147D39B);
+- then vfunc +0x458 of the container (0x147D592), with the container's
+  write lock held.
+
+The self-test does the same on the main thread:
+
+1. Lock the body's inventory. Find the entry by form and worn flag.
+2. `listed = IsItemShownInUI(e) && LootableCount(e, &handle) > 0
+   && !IsQuestItem(e)`: the three tests the NPC loot visitor makes
+   (**READ** 0xB614A1 to 0xB614CB). Not listed: the take is not made.
+3. Make the stack handle (MakeItemHandle, as `Strip.cpp` does).
+4. Request: object and instance from the entry (borrowed, add a
+   reference around the call), handle, count, reason 0x2A,
+   destination. **READ**: the object must not be null (0xB666C1).
+5. Call 0x19480B0 at its entry, lock still held. S9 runs first.
+6. Release the handle. Unlock.
+
+An NPC taker is the same call with a spawned living actor as the
+destination.
+
+Not callable: the quick-loot handler itself (0x147CC10), the container
+menu transfer (0x1EB01A0) and its Take All worker. They need the HUD
+or menu objects and input.
+
+### 4.6 Resurrect
+
+`prid`, `resurrect`. **READ**: the handler calls Actor vfunc +0x9C8
+(0x190AF10) `(actor, true, has3D)` (0xC22266 to 0xC22272).
+
+### 4.7 Unconscious
+
+`prid`, `setunconscious 1`. **OBSERVED** earlier: life state 3.
+
+### 4.8 Bleedout
+
+`prid`, `fbo`. Whether it takes on a non-essential actor is not known.
+The test reads the life state for 300 frames and reports what it saw.
+No change: INVALID.
+
+### 4.9 Death with no 3D
+
+Kill in the same `Tick` as the spawn, before 4.2 is true (cache 0 or
+no process). If the cache is already non-zero: INVALID (not staged).
+
+### 4.10 Save and load
+
+1. `save lootfix_selftest`. Wait 600 frames, then in-world 120 frames.
+2. Kill one living fixture (the marker). In the same `Tick`:
+   `load lootfix_selftest`. Return from `Tick` at once.
+3. Load done = the marker is alive again (life state 0) and the player
+   has been in the world for 120 frames in a row.
+   Timeout 60 seconds of real time: INVALID.
+
+**OBSERVED** (game run 1): dynamic references keep their form ids
+across a load.
+
+### 4.11 Cell leave and return
+
+`coc <sAwayCell>`; in-world 300 frames; `coc <sHomeCell>`; then sample
+every frame for 600 frames. In-world is the test of 2.1.
+**INFERRED**: the away cell loads cleanly from a console `coc` in a
+new game; the key lets the owner name another.
+
+### 4.12 ST-D, optional: who frees a process
+
+- **READ** 0x1936490 takes the actor out of the process lists
+  (0x1936519) and deletes its process objects. Twelve direct callers:
+  0x60DDF0, 0x6198D0, 0xB4A9C0, 0xB4B340, 0x18D8A60, 0x19198A0,
+  0x1935480, 0x1A1EAC0, 0x1A3CB00, 0x1A89EB0, 0x1A8BA60 (twice).
+- With `bProbeProcessFree=1` the dev build puts a pass-through entry
+  detour on it (same five-byte patch and gateway code as S5 and S9;
+  the first instruction `mov [rsp+0x20], rbx` is five bytes and can
+  move). It pushes `{actor id, on main thread?}` into a lock-free ring
+  and calls the original. Installed after the mod's six seats, on its
+  own; a failure leaves the mod as it is and the probe off.
+- It needs one more branch-pool slot, asked for at load in dev builds.
+- It shows the thread only for callers that fire in the run (cell
+  leave, load, delete). Code last; skip if time is short.
+
+---
+
+## 5. Reading state
+
+All on the main thread, each read under the actor's inventory lock
+where it walks entries (the lock is recursive, as the mod uses it).
+
+| Fact | How |
+|---|---|
+| life state | `(u32[actor+0xF8] >> 17) & 0xF` |
+| cached mask | `game::MaskCache`, `game::ReadMask` |
+| process identity | pointers at `actor+0x228` and `[process+8]`, compared, never followed later |
+| worn set | `mask::ReadWorn` (engine `WornCount`) and the entry flags |
+| inventory snapshot | per entry: form id, instance pointer, stack total, worn bits |
+| listed | the three calls of 4.5 step 2 |
+| expected mask | `RuleForTheDead`, `MaskBase` from `MaskRule.h` on the values read |
+| eligible | `Eligible(actor)` |
+| the mod's lines | `OnLogLine` keeps the last 1024 lines; a test asks "line starting with X naming id Y since frame F" |
+| strip made no world reference | `NoteStripRemoval`: out handle is 0. **READ**: 0xB66680 zeroes it at entry (0xB666B9) and `Actor::RemoveItem` copies it out (0x19480E0). **INFERRED**: it is non-zero only when a reference was dropped |
+| nothing reached the player | the player's count of that form is unchanged |
+| timing | frame counter of `Tick`; real time from `steady_clock` |
+
+Crime: not read. See 7.3.
+
+---
+
+## 6. The tests
+
+One row each. Timeouts are frames at any frame rate; a watchdog ends
+the whole run after 10 minutes of real time (rest: INVALID, then
+`Finish`). Expected time: 3 to 5 minutes.
+
+Result words: PASS, FAIL, INVALID (the situation could not be staged;
+says nothing about the mod), SKIP (input missing, for example no ESM).
+
+| Id | Name | Steps | Checks (all must hold) |
+|---|---|---|---|
+| T00 | preflight | none | main thread (3.4); mod installed; self-test table verified; player handle global equals `[player+0x24]` |
+| T01 | alive | spawn pirate A, ready | mask has bit 1; bit 2 only if a helmet is worn, bit 4 only if a pack is worn; not `Eligible`; worn suit: `LootableCount` = total - 1 |
+| T02 | death.suit | kill A; sample every frame until the clothes line or 400 frames | line `clothes A added=` or `kept=` with `equipped=1`; no `strip A item=` line; cache still equals the mask before death; every worn ARMO listed; exactly one body-apparel entry, worn; no worn form's total rose (no 10% copy) |
+| T03 | loot.order | on A take suit, helmet, pack, clothes (4.5); after each wait up to 300 frames for the cache | cache 07, 0E, 1C, 18, 18 in turn (or what `RuleForTheDead` gives for the set actually worn); the taken piece is gone from A and +1 on the player; a `S9 unequip A ... by=player` line per worn piece; worn flags of the rest unchanged |
+| T04 | corpse.console | spawn B, kill, settle; `unequipall`; then `equipitem` its clothes form | cache becomes 18 after the first; clothes entry worn and cache still 18 after the second; `mask B 07->18 by=engine` line |
+| T05 | hidden.suit | spawn C; stage 4.4 with clothes; snapshot; kill; settle; then take the clothes | mask before death has bits 1, 2, 4 clear; one `strip C item=` line per worn suit, helmet, pack, none with FAILED; each such form's total fell by exactly 1; none worn; out handle 0 for each; player counts unchanged; no `clothes C added`; cache unchanged by the death; clothes listed; after the take: cache 18, nothing worn |
+| T06 | hidden.noclothes | spawn C2; hide by "av" without clothes (nudge: `unequipitem` and `equipitem` its pack); kill | as T05 for the strip; line `clothes C2 none: no suit worn`; cache 18 |
+| T07 | hidden.spare | spawn D; `additem` one more of its worn suit's form; note both instance pointers; stage 4.4; kill | PASS: one strip line for the suit, the suit form's total is 1, that entry is unworn and has the spare's instance. PASS with note: a `FAILED: still worn` line and both copies still there. FAIL: the spare is gone, or the total is off |
+| T08 | hidden.helmet | spawn E; stage "helmet hidden" (mask 15); kill | exactly one strip line, for the helmet; suit and pack still worn and listed; clothes added and worn; cache 15 |
+| T09 | death.no3d | 4.9 with pirate F; settle 600 frames | either `strip F none: no mask at death`, then nothing removed, every worn piece listed, cache = rule from 7 on the worn set; or strip lines that match the mask the row reports |
+| T10 | resurrect | spawn G, kill, settle, snapshot; `resurrect`; wait alive; snapshot; kill; settle | second death: `kept=` line, or `added=` only if no body-apparel entry was carried at that death; never two sets added for one death |
+| T11 | unconscious | spawn H; 4.7 | life state as reported; not `Eligible`; `LootableCount` of the worn suit = total - 1; mask unchanged |
+| T12 | bleedout | spawn I; 4.8 | same as T11 for the state reported |
+| T13 | npc.take | spawn J (kill, settle) and K (alive); take J's suit with K as destination | `S9 unequip J ... by=npc`; cache 07 to 0E; K holds the suit |
+| T14 | civilians | spawn L (citizen) and M (guard); give L the hat if it wears none; kill both; take clothes and hat | clothes and hat listed; `clothes L none: no suit worn` (when no suit); after the takes cache 18 and nothing worn |
+| T15 | save.load | snapshot all bodies; spawn N, ready; 4.10 with N as marker; then watch 600 frames | load seen; N alive with the inventory it had at the save; no `strip N` and no `clothes N added` line after the load; every body: cache, worn flags and totals equal to the snapshot; no `repair <body>` line |
+| T16 | cell.return | snapshot; 4.11 | at the end every body: cache equals the snapshot, worn flags and listing unchanged. Reported: process rebuilt or not, first non-zero cache frame, `repair` lines |
+| T17 | price | section 8 | section 8 |
+| T18 | processfree | only with ST-D; counts calls during T15 and T16 | reported, no verdict |
+
+Each test waits for its bodies to settle: the clothes job's line for
+that id, or 400 frames.
+
+Facts the runner collects while the tests run (section 9, `FACT`):
+
+- per death: frames at life state 1, and the frame and life state at
+  which the clothes were first worn (equip at life 1 or later);
+- the `dying <id> life1=` numbers, minimum and maximum;
+- the life state of unconscious and of bleedout;
+- suits carried before and after `resurrect`;
+- in T15: frames the player had no parent cell during the load;
+- in T16: per body, frames with a process present and the cache at 0.
+
+---
+
+## 7. What this settles, and what it cannot
+
+### 7.1 Steps of PLAN-V1 section 10
+
+| Step | Test | Settled? |
+|---|---|---|
+| R1 | T04, T03 | the mask follows on a corpse: yes. "Is drawn": by **READ** only (7.3 item 1) |
+| R2 | T01, T02 | yes: human test, death job, equip on a corpse |
+| R3 | T03 | yes for S9, handles, masks. Drawing: 7.3 item 1 |
+| R4 | none | **no**: container menu and Take All (7.3 item 2) |
+| R4b | T05, T06 | yes, except crime (7.3 item 3) |
+| R4c | T07 | yes |
+| R4d | T09 | yes if the same-frame kill stages it; else INVALID |
+| R5 | T15 | yes |
+| R6 | T16 | state after return: yes. What is drawn before the first store: no |
+| R7 | T10 | yes |
+| R8 | T14 | listing and masks: yes. Theft of owned gear: no |
+| R9 | T12 | yes if `fbo` takes; else INVALID |
+| R10 | T11 | yes |
+| R11 | T13 | S9 and the body for an actor taker: yes. A real AI looter: not staged; its route is **READ** (finding 2) |
+| R12 | T15 | yes (kill and load in the same frame) |
+
+### 7.2 Unknowns of PLAN-V1 section 11 and of the handoffs
+
+| Item | Settled by |
+|---|---|
+| 1 corpse draws skin and clothes | mask: T04. Drawing: 7.3 item 1 |
+| 2 cell return | T16, partly |
+| 3 actor keyword test sees the race | T02 (S7 queued the body; worn suit listed) |
+| 4 toggle-wrapper hand-over | **not** (container menu) |
+| 5 resurrect hands out the outfit | T10, fact "suits before and after" |
+| 6 bleedout life state | T12 |
+| 7 NPC looters use RemoveItem | **READ** now (finding 2); T13 for the body |
+| 8 vanilla quick loot has no Take All | not a runtime question |
+| 9 worn flags are in the loaded inventory | T15 |
+| 10 helmet shown without the suit bit | T03 (mask 0E with the helmet worn); drawing by **READ** |
+| 11 helmet or pack bit only when worn | T01 on every spawned pirate |
+| 12, 13 | not runtime questions |
+| 14 equip at life state 1 or later | T02 and every death: fact per death |
+| 15 strip deletes, no drop, no crime | T05: deletes yes, no drop yes, crime 7.3 item 3 |
+| 16 player has no parent cell during a load | T15 fact |
+| 17 handle removal takes the piece itself | T05, T07 |
+| 18 vfunc +0x560 and +0x558 | **READ** now (finding 1) |
+| 19 raw note across a load | T15 |
+| 20 thread that frees a process | T18 with ST-D, for the callers that fire |
+| life-1 duration (fix round 4) | fact from every death; console kills only |
+| two copies of the worn piece (fix rounds 4, 5) | T07 |
+
+### 7.3 Cannot be settled by this run, and why
+
+1. **What is actually drawn.** The state behind it is a per-part
+   flag: 0x18E6A80 sets bit 0x10 of the part's byte `+0x93` when no
+   keyword bit matches the cache, and syncs the node's cull bit
+   (**READ** 0x18E6BAB to 0x18E6BF4). Reading it needs the walk
+   `ApplyWornVisibility` makes over the parts (0x18E68C1 to
+   0x18E6A42), which was not read for this plan. Follow-up ST-E: one
+   more read, then "part hidden" becomes a check in T03 to T06 and
+   T16. Until then: the cache is right, the writer ran, and the code
+   that turns the cache into part flags is **READ**.
+2. **Container menu transfer, Take All, seat S6, seat S1b, the toggle
+   wrapper.** They hang off the menu object and a button press.
+   Driving a menu from the DLL is a separate, larger read.
+3. **Crime.** The test bodies are hostile and unowned, so no route
+   could raise one; a check would pass without saying anything. What
+   is checked instead: no destination, no world reference, nothing in
+   the player's inventory. Owned gear on a corpse does not exist in
+   the base data (**DATA**, PLAN-V1 2.1).
+4. **The real quick-loot handler and StarUI's Take All.** The run
+   sends the request that handler builds, not the handler.
+5. **A looting AI.** Not staged. Read instead (finding 2).
+6. **Deaths by damage.** Only the console kill is used.
+7. **Sell price per item.** Section 8.
+8. **Engine Fixes.** The run says nothing unless it is in the profile.
+
+---
+
+## 8. Sell price
+
+**READ** 0xD834A0 (id 69504), all of it:
+
+- arguments: seller handle, buyer handle, an integer value. No item.
+- it resolves both handles (0xD834FD, 0xD8353D);
+- runs perk entry point 0x3C on the seller, with the buyer and one
+  piece of the buyer's own extra data as arguments (0xD835D7 to
+  0xD835E7; extra type 0xB6 from the buyer, 0x533EC0);
+- runs entry point 0x08 on the buyer the same way (0xD8365B);
+- multiplies by the float at 0x5EF7070 when the seller handle equals
+  the global at 0x5E7171C (0xD836CA to 0xD836DF);
+- returns at least 1 for a positive price.
+- All 15 callers pass `(handle, handle, value)`; the barter callers do
+  so once per item (0x15D816E, 0x4943E0).
+
+**INFERRED, important**: the perk in `marthLootFix-SellPrice.esm`
+tests "is in the gear list" on the entry point's second condition tab.
+That tab's subject is the buyer, not the item sold. Then the test is
+never true and the perk does nothing. The template it copies,
+`VendorModsNeon`, tests lists of resource items the same way
+(**DATA**), which fits a vanilla feature that never worked.
+A direct call cannot prove the item case either way, because the
+function has no item to give.
+
+T17, when the ESM is loaded and the player has the perk (else SKIP):
+
+- `p = TradePrice(playerHandle, handleOfALivingFixture, 1000)`;
+- `base = 1000 * [0x5EF7070]` (125 with the base game's 0.125);
+- report `p`, `base`, `p / base`.
+
+| Outcome | Meaning | Row |
+|---|---|---|
+| ratio 1.0 | the perk does not act in the price function | FAIL (design) |
+| ratio 0.25 | the perk acts on every sale, guns too | FAIL (design) |
+| other | another perk is in play; reported | INVALID |
+
+Under this reading no outcome is a PASS: "suit at value x 0.125 x 0.25
+and gun at value x 0.125" cannot come out of a function without an
+item. The row exists to put a number on it. The fix is a planning
+question (where the game knows the item when it prices it), not part
+of this plan.
+
+Commerce: a new game has no Commerce rank; the ratio would show it.
+
+---
+
+## 9. Output
+
+Everything goes to the mod's log with the prefix `[selftest]`.
+The coordinator reads `grep '\[selftest\]'` and, for detail, the mod's
+own check lines between a test's `BEGIN` and `ROW`.
+
+```
+[selftest] RUN start build=<version>-dev-selftest tests=<n> home=<cell> away=<cell> esm=<0|1> probe=<0|1>
+[selftest] BEGIN T05 hidden.suit frame=<n>
+[selftest] STEP T05 spawn id=FF00xxxx base=0005432B
+[selftest] STEP T05 staged route=<place|av|force> mask=18 frames=<n>
+[selftest] STEP T05 kill frame=<n> life=<n>
+[selftest] CHECK T05 <name> ok|BAD got=<value> want=<value>
+[selftest] ROW T05 hidden.suit PASS|FAIL|INVALID|SKIP reason="<short text>"
+[selftest] FACT <key> <name>=<value> ...
+[selftest] ==== SUMMARY ====
+[selftest] | id  | name            | result  | reason                 |
+[selftest] | T00 | preflight       | PASS    |                        |
+...
+[selftest] TOTAL pass=<n> fail=<n> invalid=<n> skip=<n> frames=<n> seconds=<n>
+[selftest] RUN end cleanup=<ok|left <n> actors>
+```
+
+`FACT` keys, one line each:
+
+```
+FACT death id=<id> life1.frames=<n> worn.frame=<n> worn.life=<1|2>
+FACT dying n=<count> min=<n> max=<n>
+FACT unconscious life=<n>
+FACT bleedout life=<n>
+FACT resurrect suits.before=<n> suits.after=<n> clothes.before=<n> clothes.after=<n>
+FACT hide route=<place|av|force> av.alone=<0|1>
+FACT load nocell.frames=<n> seconds=<n>
+FACT cellreturn id=<id> process.rebuilt=<0|1> cache0.frames=<n> first.mask=<hex> repair.lines=<n>
+FACT price value=1000 base=<f> got=<f> ratio=<f>
+FACT processfree calls=<n> main=<n> other=<n>
+```
+
+A `CHECK ... BAD` line is the first thing to read on a FAIL: it names
+the one comparison that failed, with both values. Masks are two hex
+digits, as in the mod's own lines.
+
+---
+
+## 10. Traps
+
+- **Main thread only.** Every self-test call runs in `Tick`, which the
+  frame task calls. The log tap and the strip tap are main-thread
+  callers too (`log::Line` and the clothes job). The ST-D probe is the
+  one piece on other threads: ring push only, no log, no allocation.
+- **Do not disturb the mod's jobs.** `Tick` runs after them. It never
+  calls `StripHidden`, the clothes job or the repair job. It never
+  writes a mask cache. It reads with the same helpers the mod uses.
+- **Never keep a pointer across frames**, and touch nothing after a
+  `load`, `coc` or `save` line in the same `Tick`.
+- **Engine work takes frames.** 3D, equip on the living (it may go
+  through the AI process), mask stores after an unequip, and the
+  clothes job's own retry (up to 300 frames). Every step polls with a
+  timeout; a timeout during staging is INVALID, after staging FAIL.
+- **Kill inside `Tick`** runs S7 and S5 re-entrantly under the frame
+  task. Both only push to rings. SFSE holds its task mutex around the
+  task (recursive, same thread).
+- **Printf.** Pass the console line as an argument of `"%s"`.
+- **Hostile fixtures.** Combat and detection are off for the run; god
+  mode on. Without that the player dies unattended.
+- **The take holds the inventory lock around RemoveItem**, like quick
+  loot. S9 releases only its own lock level before its unequip; this
+  is the real condition and must be the tested one.
+- **Borrowed references** in the removal request: add one to the
+  instance before the call and release it after, as `Strip.cpp` does.
+  Always release the stack handle.
+- **Listing calls take the registry lock inside** (`LootableCount`
+  resolves the owner handle). Do not call them from the handle
+  callback of 3.3.
+- **Save safety.** Dev build only. The run saves once, under its own
+  name, and loads only that save. It never writes the mod's state.
+  Do not ship or keep the save.
+- **A run in a played save** would spawn and kill next to the player.
+  The trigger file belongs in the test profile only; the log line at
+  start says so.
+- **Engine Fixes.** Nothing here touches the Actor mask vtable slot,
+  and the self-test sources must not name it. The probe seat is an
+  entry detour on another function.
+- **Seat table.** The self-test's table is verified at load, before
+  the address library is freed. A failure turns the self-test off and
+  leaves the mod alone.
+- **`sTests` and order.** T15 must come before T16 (bodies restored
+  by the load are what the cell test looks at); T03 uses T02's body.
+  The runner refuses a partial list that breaks a dependency.
+- **Cleanup is by registry**, also after the load: ids are stable
+  (**OBSERVED**). An id that no longer resolves is counted, not
+  chased.
+- **Public repository.** No personal path or name in the sources, the
+  log lines or this file.
+
+---
+
+## 11. Acceptance checks for the coder and the reviewer
+
+1. Release DLL: the four checks of section 1.
+2. HostTest verifies every row of 3.1 against the exe, and these
+   extra bytes: the tail jump of `Debug.ExecuteConsole` into
+   0x1EA1E10 (0x2003505 to 0x200350C); the last-created read in
+   `PickLastRef` (0xC6753F, 0xC67550); the reason byte 0x2A in quick
+   loot (0x147D38C); `call [rax+0x560]` in 0xB21650; the vfunc +0x458
+   call at 0xB612F8.
+3. Dev DLL with no trigger file: LoadTest passes unchanged.
+4. Dev DLL with the file: the log has `RUN start`, one `ROW` per test,
+   `SUMMARY`, `TOTAL`, `RUN end`, also when the watchdog fires.
+5. Review reads every call of section 3 against the signature column
+   and its evidence, the lock order in 4.5, and the `Finish` path.
+6. No self-test symbol is referenced outside `#ifdef`.
+
+---
+
+## 12. Build order and size
+
+| Stage | Content | Lines (estimate) |
+|---|---|---|
+| ST-A | option, wiring, table, wrappers, registry, `Finish`, rows, T00 to T04 | 900 |
+| ST-B | hide staging, T05 to T10 | 450 |
+| ST-C | T11 to T17, save and load, cell leave | 450 |
+| ST-D | optional probe and T18 | 150 |
+| build | CMake, `build.sh`, HostTest additions | 150 |
+
+About 2,000 lines, of which about 70 are `#ifdef` lines in the plugin
+sources. ST-A alone already answers R1, R2, R3 and the equip timing.
+ST-E (part flags, 7.3 item 1) is a later plan of its own.

@@ -42,7 +42,6 @@ namespace swl::strip
 		{
 			void*         object = nullptr;
 			void*         instance = nullptr;  // referenced while we hold it
-			std::uint32_t count = 1;  // one copy: the one that was worn (fix round 4: a worn entry may hold more)
 			std::uint32_t bits = 0;
 		};
 
@@ -77,7 +76,7 @@ namespace swl::strip
 					continue;
 				}
 				Piece& p = out[n++];
-				p = { form, Ptr(entry, kEntry_Instance), 1, bits };
+				p = { form, Ptr(entry, kEntry_Instance), bits };
 				AddRef(p.instance);
 			}
 			return n;
@@ -89,48 +88,35 @@ namespace swl::strip
 			return CarriedOf(game::Ptr(actor, game::kRefr_Inventory), p.object, p.instance, pairWorn);
 		}
 
-		// Just before the unequip, under the lock: which entry holds the worn piece (fix round 5, review finding 1). Taken
-		// per piece, not in FindHidden: an earlier piece's removal may have emptied an entry and moved the ones after it.
-		WornMark MarkNow(void* actor, const Piece& p)
-		{
-			engine::InventoryLock lock(actor);
-			WornMark              mark;
-			MarkWorn(game::Ptr(actor, game::kRefr_Inventory), p.object, p.instance, mark);
-			return mark;
-		}
-
-		// After the unequip: the stack handle of the entry that held the worn piece, referenced (0x63CF10, as the
-		// per-entry removal step makes it under the list's lock, 0xB8F598). The unequip leaves the entry where it was:
-		// the engine's own per-entry step unequips at 0xB67191 and goes on with the same entry pointer (0xB6720C,
-		// 0xB6721E). The entry named is the one MarkNow found worn (fix round 5): the removal takes the first entry the
-		// engine counts equal to the named one, so naming an earlier never-worn spare that differs from the piece would
-		// delete the spare and leave the piece. With no mark (nothing of the pair worn at MarkNow), or when the marked
-		// entry cannot be found again (merged away, or moved with a new stacks array) or is still worn, FindStripEntry
-		// names an entry only when it is the pair's single entry; two or more: NoEntry, nothing deleted (fix round 6).
+		// Under the lock: the stack handle of the piece's own entry, referenced (0x63CF10, as the per-entry removal step
+		// makes it under the list's lock, 0xB8F598). Nothing is unequipped first, so that entry is the one of the pair
+		// still worn (FindStripEntry); it is named only when it holds exactly one copy and no entry of the same object is
+		// before it.
 		//
 		// Why a handle (READ): without one, TESObjectREFR::RemoveItem matches entries by {object, instance} when the
 		// request names an instance (0xB7C5E4 -> 0xB89FD0) and by object alone when it does not (0xB7C642 -> 0xB8A8C0,
-		// compare at 0xB8A933), removing from the first matching entries in list order (visitor 0xB8F540 -> 0xB67100
-		// until the count is met). A null-instance piece would take a different carried copy first. With a handle it
-		// resolves the entry (0xB89690 -> 0xB84890) and removes only from entries equal to it by the engine's own test
-		// 0x63F060 (same object, instance data, flag 0x20 and extra data; the worn bits are not compared), the first
-		// such entry in list order. So the handle is made only once no entry of the pair is worn, or when the worn
-		// piece is the only entry of its object and holds that one copy alone (FindStripEntry, fix rounds 3 and 4):
-		// then whatever entry the removal takes is one the engine treats as the same item, and the piece is no longer
-		// worn. A worn entry holding more than one copy, still worn, is refused: the removal's own step would unequip
-		// and the request names one copy of a stack the engine treats as one worn item (0xB67191).
-		StripEntry MakeHandle(void* actor, const Piece& p, const WornMark* mark, std::uint32_t& handle)
+		// compare at 0xB8A933), removing from the first matching entries in list order. With a handle (0xB67AEE ->
+		// 0xB89690) it resolves the entry once (0xB84890) and walks the list from index 0 (0xB896C5), visiting each entry
+		// the engine's own test counts equal to the resolved one (0x63F060 at 0xB8974F: object first, 0x63F096, then flag
+		// 0x20, the quest-item test, playability, instance data and extras; the worn bits are not compared). So an earlier
+		// equal spare would be taken first: refused (EarlierCopy). With none, the first equal entry is the worn one
+		// itself; the per-entry step (0xB67100) unequips it because the count covers its whole stack (worn test 0xB6710D,
+		// count 0xB6714F, Unequip 0x19A2780 at 0xB67191: manager, actor, the entry, null, 0, 0, 1, 0, null) and goes on removing
+		// that same entry pointer (0xB6720C, 0xB6721E). The body's mask and 3D follow the engine's own unequip.
+		// `carried`: the object's total over all its entries, read under the same lock.
+		StripEntry MakeHandle(void* actor, const Piece& p, std::uint32_t& handle, std::uint32_t& total, std::uint32_t& carried)
 		{
 			engine::InventoryLock lock(actor);
 			void* const         list = game::Ptr(actor, game::kRefr_Inventory);
 			std::uint32_t       index = 0;
-			const StripEntry    found = FindStripEntry(list, p.object, p.instance, p.count, index, mark);
-			if (found != StripEntry::Found) {
-				return found;
+			bool                pairWorn = false;
+			const StripEntry    found = FindStripEntry(list, p.object, p.instance, index, total);
+			carried = CarriedOf(list, p.object, p.instance, pairWorn);
+			if (found == StripEntry::Found) {
+				// Never fall back to a removal without a handle: that is the matching this replaces.
+				engine::g.makeItemHandle(&handle, game::At<std::uint32_t>(list, game::kList_OwnerHandle), index);
 			}
-			engine::g.makeItemHandle(&handle, game::At<std::uint32_t>(list, game::kList_OwnerHandle), index);
-			// Never fall back to a removal without a handle: that is the matching this replaces.
-			return handle != game::kNoHandle ? StripEntry::Found : StripEntry::NoEntry;
+			return found;
 		}
 	}
 
@@ -143,50 +129,42 @@ namespace swl::strip
 		const std::size_t n = FindHidden(actor, deathMask, pieces);
 		std::uint32_t     removed = 0;
 		for (std::size_t i = 0; i < n; ++i) {
-			Piece&                   p = pieces[i];
-			const engine::ObjectPair pair{ p.object, p.instance };
-			// Off first, as TESObjectREFR::RemoveItem would do itself for a whole worn stack (0xB67191), so the body's
-			// 3D and mask follow the engine's own unequip path.
-			const WornMark mark = MarkNow(actor, p);
-			if (!mark.set && g_settings.logChecks) {
-				// Fix round 6 (review finding 1): FindHidden saw it worn, MarkNow did not (an earlier piece's unequip or
-				// removal, or another writer). No entry is known to be the piece's own: only the pair's single entry
-				// may be named below; with two or more, NoEntry and nothing is deleted.
-				log::Line("strip %08X item=%08X bit=%u no mark: not worn before the unequip, single entry only", game::FormId(actor),
-					game::FormId(p.object), p.bits);
-			}
-			engine::g.unequip(*engine::g.equipManager, actor, &pair, nullptr, false, false, true, false, nullptr);
-			std::uint32_t    handle = game::kNoHandle;
-			const StripEntry made = MakeHandle(actor, p, mark.set ? &mark : nullptr, handle);
+			Piece&           p = pieces[i];
+			std::uint32_t    handle = game::kNoHandle, total = 0, carried = 0;
+			const StripEntry made = MakeHandle(actor, p, handle, total, carried);
+			const bool       named = made == StripEntry::Found && handle != game::kNoHandle;
 			bool             gone = false;
-			if (made == StripEntry::Found) {
-				bool                wornBefore = false;
-				const std::uint32_t carried = CarriedNow(actor, p, wornBefore);  // all entries of this object (old spares too)
+			if (named) {
 				RemoveRequest request;
 				request.object = p.object;
 				request.instance = p.instance;
 				request.handle = handle;
-				request.count = p.count;
+				request.count = 1;
 				std::uint32_t outHandle = game::kNoHandle;
 				// Actor::RemoveItem's original, through the S9 gateway: our S9 code does not see it, the engine does all
-				// of it (TESObjectREFR::RemoveItem, then nothing more for a dead actor).
+				// of it (TESObjectREFR::RemoveItem: unequip of the named worn entry, then its removal).
 				loot::g_removeItem(actor, &outHandle, &request);
-				if (void* const registry = *engine::g.handleRegistry; registry && handle != game::kNoHandle) {
+				if (void* const registry = *engine::g.handleRegistry; registry) {
 					engine::g.releaseItemHandle(registry, &handle);
 				}
-				// Gone: the object's total fell by exactly the one copy and nothing of the pair is still worn (the piece
-				// itself, not only an equal copy, has left the body's worn set; no other copy went with it).
+				// Gone: nothing of the pair is worn any more and the object's total fell by exactly one.
 				bool                wornAfter = true;
 				const std::uint32_t left = CarriedNow(actor, p, wornAfter);
-				gone = left + p.count == carried && !wornAfter;
+				gone = left + 1 == carried && !wornAfter;
 			}
 			removed |= gone ? p.bits : 0u;
 			if (g_settings.logChecks) {
-				const char* why = made == StripEntry::NoEntry   ? " FAILED: no entry or no handle after the unequip" :
-				                  made == StripEntry::StillWorn ? " FAILED: still worn after the unequip, with another copy of it carried, not removed" :
-				                  gone                          ? "" :
-				                                                  " FAILED: total did not fall by exactly one, or still worn";
-				log::Line("strip %08X item=%08X bit=%u%s", game::FormId(actor), game::FormId(p.object), p.bits, why);
+				const std::uint32_t id = game::FormId(actor), item = game::FormId(p.object);
+				if (made == StripEntry::WornStack) {
+					log::Line("strip %08X item=%08X bit=%u FAILED: worn entry holds %u copies, not removed", id, item, p.bits, total);
+				} else {
+					const char* why = made == StripEntry::NotWorn     ? " FAILED: no worn entry of it left, not removed" :
+					                  made == StripEntry::EarlierCopy ? " FAILED: an entry of the same object is before the worn one, not removed" :
+					                  !named                          ? " FAILED: no stack handle, not removed" :
+					                  gone                            ? "" :
+					                                                    " FAILED: total did not fall by exactly one, or still worn";
+					log::Line("strip %08X item=%08X bit=%u%s", id, item, p.bits, why);
+				}
 			}
 			game::Release(p.instance);
 		}
