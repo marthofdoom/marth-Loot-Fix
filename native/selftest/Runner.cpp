@@ -33,6 +33,8 @@ namespace swl::selftest
 		using Clock = std::chrono::steady_clock;
 
 		constexpr std::uint64_t kWatchdogSeconds = 600;
+		constexpr std::uint64_t kRoundSeconds = 60;  // added to the watchdog per iRepeatLoad round
+		constexpr std::uint32_t kMaxRepeatLoad = 50;
 
 		// The default soak scenes (13), about 240 s each: name|cell editor id|marker form id or empty|seconds[|fight].
 		constexpr char kDefaultScenes[] = "spaceport|NewAtlantisSpaceport|00004D83|240;shop|CityNewAtlantisStoreOutland||240;"
@@ -70,6 +72,7 @@ namespace swl::selftest
 			// Fix round "run 9: the two loops", the A/B for run 10: 0 = the frame seat skips its load watch
 			// (WatchForLoad, 26b8b08), so the release behaves as 7f94b2e did across a load (nothing cleared). Dev only.
 			bool watchLoad = true;
+			std::uint32_t repeatLoad = 0;  // T15 then T16 again this many times after the tests (0: off)
 		};
 
 		enum class State : std::uint8_t
@@ -89,6 +92,8 @@ namespace swl::selftest
 		State                       g_state = State::Off;
 		std::vector<const TestDef*> g_plan;
 		std::vector<std::string>    g_notBuilt;  // asked for in sTests, part of a later stage
+		std::vector<std::string>    g_ids;       // g_plan's row ids (rows keep the pointers): T15#01 in a round
+		std::size_t                 g_listed = 0;  // g_plan's entries before the iRepeatLoad rounds
 		std::size_t                 g_index = 0;
 		Ctx                         g_ctx;
 		std::uint64_t               g_frame = 0;
@@ -326,6 +331,8 @@ namespace swl::selftest
 					ini.probe = value == "1";
 				} else if (key == "bwatchload") {
 					ini.watchLoad = value != "0";
+				} else if (key == "irepeatload") {
+					ini.repeatLoad = static_cast<std::uint32_t>(std::min<unsigned long>(std::strtoul(value.c_str(), nullptr, 10), kMaxRepeatLoad));
 				} else {
 					Out("ini: unknown key %s, ignored", key.c_str());
 				}
@@ -340,6 +347,26 @@ namespace swl::selftest
 				}
 			}
 			return nullptr;
+		}
+
+		// The iRepeatLoad rounds after the tests (T15 then T16 each, whatever sTests names), and every entry's row id.
+		void AddRounds()
+		{
+			g_listed = g_plan.size();
+			for (std::uint32_t k = 0; k < g_ini.repeatLoad; ++k) {
+				g_plan.push_back(FindTest("T15"));
+				g_plan.push_back(FindTest("T16"));
+			}
+			g_ids.clear();
+			for (std::size_t i = 0; i < g_plan.size(); ++i) {
+				std::string id = g_plan[i]->id;
+				if (i >= g_listed) {
+					char round[8];
+					std::snprintf(round, sizeof(round), "#%02zu", (i - g_listed) / 2 + 1);
+					id += round;
+				}
+				g_ids.push_back(id);
+			}
 		}
 
 		// The tests of the run, in table order. False (with the reason logged) for an unknown id or a broken dependency.
@@ -380,6 +407,7 @@ namespace swl::selftest
 					return false;
 				}
 			}
+			AddRounds();
 			return true;
 		}
 
@@ -442,6 +470,8 @@ namespace swl::selftest
 
 		double Fps(std::uint64_t frames, std::uint64_t ms) { return ms ? 1000.0 * static_cast<double>(frames) / static_cast<double>(ms) : 0.0; }
 
+		std::string WallMs();
+
 		void Begin()
 		{
 			const TestDef& t = *g_plan[g_index];
@@ -450,14 +480,17 @@ namespace swl::selftest
 				ToggleWorld();
 				g_worldSet = true;
 			}
-			g_ctx = Ctx{};
-			g_ctx.id = t.id;
+			if (g_index >= g_listed && (g_index - g_listed) % 2 == 0) {
+				Out("REPEAT round %zu/%u begin wall=%s", (g_index - g_listed) / 2 + 1, g_ini.repeatLoad, WallMs().c_str());
+			}
+			g_ctx = Ctx{};  // T15 and T16 reset their own state in phase 0
+			g_ctx.id = g_ids[g_index].c_str();
 			g_ctx.name = t.name;
 			g_ctx.frame = g_frame;
 			g_ctx.phaseFrame = g_frame;
 			g_ctx.lost = LostLines();
 			g_testSince = Clock::now();
-			Out("BEGIN %s %s frame=%llu", t.id, t.name, static_cast<unsigned long long>(g_frame));
+			Out("BEGIN %s %s frame=%llu", g_ctx.id, t.name, static_cast<unsigned long long>(g_frame));
 		}
 
 		// The one exit path (2.2): also after an abort and the watchdog. The rows now; the cleanup runs over the next
@@ -465,7 +498,7 @@ namespace swl::selftest
 		void Finish(const char* restReason)
 		{
 			for (std::size_t i = g_index; i < g_plan.size(); ++i) {
-				AddRow(g_plan[i]->id, g_plan[i]->name, Result::Invalid, restReason);
+				AddRow(g_ids[i].c_str(), g_plan[i]->name, Result::Invalid, restReason);
 			}
 			if (g_saveMade) {
 				DeleteRunSave("finish");  // the only delete: not in T15 any more (fix round "run 7: hang after coc")
@@ -938,10 +971,11 @@ namespace swl::selftest
 			tests += (tests.empty() ? "" : ",") + id;
 		}
 		Out("ini: bRun=%d iStartFrames=%u sHomeCell=%s sAwayCell=%s sTests=%s bProbeProcessFree=%d sSoakCell=%s sSoakMarker=%s iSoakSeconds=%u "
-		    "iSoakTimescaleAt=%u iSoakTimescaleFor=%u fSoakTimescale=%g sSoakScenes=%s bWatchLoad=%d",
+		    "iSoakTimescaleAt=%u iSoakTimescaleFor=%u fSoakTimescale=%g sSoakScenes=%s bWatchLoad=%d iRepeatLoad=%u",
 			g_ini.run, g_ini.startFrames, g_ini.home.c_str(), g_ini.away.c_str(), tests.empty() ? "(all)" : tests.c_str(), g_ini.probe,
 			g_ini.soakCell.c_str(), g_ini.soakMarker.c_str(), g_ini.soakSeconds, g_ini.timescaleAt, g_ini.timescaleFor, static_cast<double>(g_ini.timescale),
-			g_ini.scenes.empty() ? "(empty: sSoakCell)" : g_ini.scenes.c_str(), g_ini.watchLoad ? 1 : 0);
+			g_ini.scenes.empty() ? "(empty: sSoakCell)" : g_ini.scenes.c_str(), g_ini.watchLoad ? 1 : 0,
+			g_ini.repeatLoad);
 		ParseScenes(true);
 		if (!g_ini.watchLoad) {
 			Out("ini: bWatchLoad=0: the frame seat does not watch for save loads this session (A/B: as 7f94b2e, nothing cleared on a load)");
@@ -1634,10 +1668,12 @@ namespace swl::selftest
 		}
 		// Running. Late spawns first: a placeatme that ran in the last pass registers its actor before any step.
 		Sweep();
-		if (Seconds() >= kWatchdogSeconds) {
+		const std::uint64_t watchdog = kWatchdogSeconds + kRoundSeconds * g_ini.repeatLoad;
+		if (Seconds() >= watchdog) {
 			const TestDef& t = *g_plan[g_index];
-			Out("WAIT timeout %s phase=%u: the run's watchdog (%llu s)", t.id, g_ctx.phase, static_cast<unsigned long long>(kWatchdogSeconds));
-			AddRow(t.id, t.name, Result::Invalid, "watchdog: 10 minutes");
+			const char*    id = g_ids[g_index].c_str();
+			Out("WAIT timeout %s phase=%u: the run's watchdog (%llu s)", id, g_ctx.phase, static_cast<unsigned long long>(watchdog));
+			AddRow(id, t.name, Result::Invalid, "watchdog: " + Num(watchdog / 60) + " minutes");
 			++g_index;
 			Finish("not run: watchdog");
 			return;
@@ -1649,6 +1685,9 @@ namespace swl::selftest
 			return;
 		}
 		AddRow(c.id, c.name, c.result, c.reason);
+		if (g_index >= g_listed && (g_index - g_listed) % 2 == 1) {
+			Out("REPEAT round %zu/%u end wall=%s", (g_index - g_listed) / 2 + 1, g_ini.repeatLoad, WallMs().c_str());
+		}
 		++g_index;
 		if (c.abortRun) {
 			Finish("not run: preflight failed");

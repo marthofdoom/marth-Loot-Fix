@@ -108,6 +108,8 @@ Marks, as in `PLAN-V1.md`:
 | `sAwayCell` | `CityNewAtlantisLodgeInt` | cell used for the cell-leave test |
 | `sTests` | (all) | comma list of test ids, for a partial run |
 | `bProbeProcessFree` | 0 | 1: install the ST-D probe (4.12) |
+| `bWatchLoad` | 1 | 0: the dev DLL's frame seat does not watch for save loads (A/B) |
+| `iRepeatLoad` | 0 | rounds of T15 then T16 again after the tests (2.3); 0 = off, at most 50 |
 | `sSoakCell` | `NewAtlantisSpaceport` | soak after the run (13): cell for `coc`; empty = no soak |
 | `sSoakMarker` | `00004D83` | soak: reference the player is then moved to (`player.moveto`); empty = none |
 | `iSoakSeconds` | 1500 | soak: seconds in the scene, counted from arrival; 0 = no soak |
@@ -162,6 +164,27 @@ Marks, as in `PLAN-V1.md`:
 - **INFERRED**: the three toggles are session state, not saved, and
   off at a new game. If the game dies mid-run they are gone with it.
 - Dev build only. The save it writes is never meant to be kept.
+
+### 2.3 Repeat rounds (`iRepeatLoad`)
+
+For the intermittent hang on T16's second `coc` after T15's console
+load. With `iRepeatLoad=N` (N > 0), after the test list and before the
+cleanup the run plays T15 then T16 again N times, rounds 1 to N,
+whatever `sTests` names. Each round saves `lootfix_selftest` again
+(overwriting), spawns, kills and loads with a new marker, then makes
+T16's round trip. Same test functions, graded as usual; rows are
+`T15#01`, `T16#01`, ... `T16#NN`, all counted in `TOTAL`, between the
+lines `REPEAT round <k>/<N> begin wall=HH:MM:SS.mmm` and `... end`.
+
+- Each round starts with a fresh `Ctx`; T15 and T16 reset their own
+  state in phase 0. The save-made flag stays set: the save is deleted
+  once, at `Finish`.
+- The markers are registered fixtures and stay (alive after the load)
+  until the normal cleanup removes them all.
+- T16 needs a dead body: a partial `sTests` without one of the death
+  tests makes its rows INVALID.
+- The watchdog is 600 s plus 60 s per round. A run it ends mid-round
+  logs no `end` line for that round; the rows left are INVALID.
 
 ---
 
@@ -994,13 +1017,15 @@ ST-E (part flags, 7.3 item 1) is a later plan of its own.
    iSoakTimescaleAt=0
    iSoakTimescaleFor=240
    fSoakTimescale=40
+   ; T15 then T16 again this many times after the tests (0 = off, at most 50; 2.3)
+   iRepeatLoad=0
    ```
 
    `bProbeProcessFree` is read and logged but not used (ST-D, not built).
    The shipped `marthLootFix.ini` is not touched; a run forces `bLogChecks` on for that session.
 3. **Start.** New game, `coc QASmoke`, then leave the game alone (no menus). The run starts by itself once the player
    has been in the world for `iStartFrames` frames, spawns and kills its own pirates next to the player, and cleans
-   up. T00 to T10 take two to four minutes; the watchdog ends the tests after 10 minutes (the soak, 5, comes on top).
+   up. T00 to T10 take two to four minutes; the watchdog ends the tests after 10 minutes, plus one per `iRepeatLoad` round (the soak, 5, comes on top).
 4. **Read the result** in `Documents/My Games/Starfield/SFSE/Logs/marthLootFix.log`:
    `grep '\[selftest\]' marthLootFix.log`. The PASS/FAIL table follows `[selftest] ==== SUMMARY ====`, then
    `TOTAL pass=.. fail=.. invalid=.. skip=..` and `RUN end cleanup=ok`. On a FAIL read that test's
