@@ -168,6 +168,13 @@ static void TestSeats(const char* exePath, const char* libPath)
 			Check(bytesAt(0xB6710D, { 0xF6, 0x42, 0x20, 0x07 }) && bytesAt(0xB6714C, { 0x48, 0x8B, 0x07, 0x39, 0x48, 0x1C }) &&
 			          bytesAt(0xB6717A, { 0x4C, 0x8B, 0xC3 }),
 				"the per-entry step unequips a worn entry when the count covers its stack, passing the entry itself (0xB6710D, 0xB6714F, 0xB6717A)");
+			// Removal stops once the count is met: the per-stack take lowers the request's remaining count
+			// (sub [rax+0x1C], r8d at 0xB673A5), and the per-entry step returns 0 when its flag is 1 and that count is
+			// <= 0 (cmp ecx, 1 / cmp [rax+0x1C], 0 / mov [rdx], 0 from 0xB67352, then reads the 0 back at 0xB67366).
+			Check(bytesAt(0xB673A5, { 0x44, 0x29, 0x40, 0x1C }) &&
+			          bytesAt(0xB67352, { 0x83, 0xF9, 0x01, 0x75, 0x1E, 0x48, 0x8B, 0x07, 0x83, 0x78, 0x1C, 0x00, 0x7F, 0x15,
+			                                0xC7, 0x02, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x47, 0x28, 0x8B, 0x00 }),
+				"removal stops after the count is met: the take lowers it (0xB673A5), the per-entry step then returns 0 (0xB67352..0xB67360)");
 		}
 
 		// Fix round 3, finding 5/6: the mask function returns 0 only when it has no 3D. Past the dead early-out it asks
