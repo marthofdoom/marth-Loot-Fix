@@ -15,7 +15,7 @@ namespace swl
 
 	// The hidden-gear strip (Docs/PLAN-V1.md 3.5), after the unequip of a worn piece {object, instance}: the index of
 	// the entry to name in the removal's stack handle, to remove `count` (1: the copy that was worn; a worn entry may
-	// hold more than one, fix round 4). The removal by handle takes from the first entry the engine treats as equal to
+	// hold more than one, fix round 4). The piece's own entry when it can still be found (WornMark below). The removal by handle takes from the first entry the engine treats as equal to
 	// the named one (0xB89690 -> 0x63F060: object, instance data, flag 0x20 and extras; worn bits not compared), so it
 	// is only made when that cannot take a never-worn spare in place of the worn piece (fix rounds 3 and 4):
 	//   StillWorn: an entry of {object, instance} is still worn (the unequip did not take) and either the list holds
@@ -32,7 +32,31 @@ namespace swl
 		NoEntry,
 		StillWorn,
 	};
-	StripEntry FindStripEntry(const void* list, const void* object, const void* instance, std::uint32_t count, std::uint32_t& index);
+
+	// Fix round 5 (review finding 1): which entry held the worn piece, recorded under the lock just before the unequip.
+	// The removal takes the first entry the engine counts equal to the named one, so naming an earlier never-worn spare
+	// that differs from the piece (extras, flag 0x20) would delete the spare and leave the piece as loot. The unequip
+	// does not move or merge entries (READ: TESObjectREFR::RemoveItem's per-entry step passes the entry itself to the
+	// same unequip at 0xB67191, with the same arguments, and goes on using that entry pointer at 0xB6720C/0xB6721E), but
+	// an earlier piece's removal or another writer could, so the mark keeps enough to tell whether it still holds.
+	struct WornMark
+	{
+		const void*   items = nullptr;   // the list's entry array then
+		const void*   stacks = nullptr;  // the entry's stacks array then
+		std::uint32_t index = 0;
+		std::uint32_t listCount = 0;
+		bool          set = false;
+	};
+	// Marks the first worn entry of {object, instance}. False (mark not set) when none is worn.
+	bool MarkWorn(const void* list, const void* object, const void* instance, WornMark& mark);
+
+	// With a set mark, Found names the marked entry when it can still be told apart and is an unworn entry of the pair
+	// holding at least `count`: at the marked index with the list's array and count unchanged, else the entry of the
+	// pair holding the same stacks array. Found again but unworn and holding less than `count`: NoEntry (never a spare
+	// in its place). Otherwise (it merged away, which leaves only entries the engine counts equal; moved with a new
+	// stacks array; or still worn) the rule above decides. StillWorn is decided first either way.
+	StripEntry FindStripEntry(const void* list, const void* object, const void* instance, std::uint32_t count, std::uint32_t& index,
+		const WornMark* mark = nullptr);
 
 	// How many of `object` the list holds (any instance, worn or not), and whether an entry of {object, instance} is
 	// still worn. The strip counts it a success only when the total fell by exactly the one copy and nothing of the

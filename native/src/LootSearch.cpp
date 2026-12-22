@@ -45,7 +45,49 @@ namespace swl
 		return worn && wanted > unworn ? worn : nullptr;
 	}
 
-	StripEntry FindStripEntry(const void* list, const void* object, const void* instance, std::uint32_t count, std::uint32_t& index)
+	bool MarkWorn(const void* list, const void* object, const void* instance, WornMark& mark)
+	{
+		using namespace game;
+		mark = {};
+		const std::uint32_t n = list ? At<std::uint32_t>(list, kList_Count) : 0;
+		const auto*         items = list ? static_cast<const std::uint8_t*>(Ptr(list, kList_Items)) : nullptr;
+		for (std::uint32_t i = 0; items && i < n; ++i) {
+			const std::uint8_t* entry = items + std::size_t{ i } * kEntry_Size;
+			if (Ptr(entry, kEntry_Object) == object && Ptr(entry, kEntry_Instance) == instance && IsWorn(entry)) {
+				mark = { items, Ptr(entry, kEntry_Stacks), i, n, true };
+				return true;
+			}
+		}
+		return false;
+	}
+
+	namespace
+	{
+		// The marked entry's index now, or -1 when it cannot be told apart from the others.
+		std::int64_t MarkedIndex(const std::uint8_t* items, std::uint32_t n, const void* object, const void* instance, const WornMark& mark)
+		{
+			using namespace game;
+			const auto ofPair = [&](std::uint32_t i) {
+				const std::uint8_t* entry = items + std::size_t{ i } * kEntry_Size;
+				return Ptr(entry, kEntry_Object) == object && Ptr(entry, kEntry_Instance) == instance;
+			};
+			if (!mark.set || !items) {
+				return -1;
+			}
+			if (items == mark.items && n == mark.listCount && mark.index < n && ofPair(mark.index)) {
+				return mark.index;  // the list was not moved or resized: the entry stayed where it was
+			}
+			for (std::uint32_t i = 0; mark.stacks && i < n; ++i) {
+				if (ofPair(i) && Ptr(items + std::size_t{ i } * kEntry_Size, kEntry_Stacks) == mark.stacks) {
+					return i;
+				}
+			}
+			return -1;
+		}
+	}
+
+	StripEntry FindStripEntry(const void* list, const void* object, const void* instance, std::uint32_t count, std::uint32_t& index,
+		const WornMark* mark)
 	{
 		using namespace game;
 		const std::uint32_t n = list ? At<std::uint32_t>(list, kList_Count) : 0;
@@ -76,6 +118,19 @@ namespace swl
 		}
 		if (pairWorn && (sameObject > 1 || wornHoldsMore)) {
 			return StripEntry::StillWorn;
+		}
+		if (mark) {
+			const std::int64_t m = MarkedIndex(items, n, object, instance, *mark);
+			if (m >= 0) {
+				const std::uint8_t* entry = items + static_cast<std::size_t>(m) * kEntry_Size;
+				if (!IsWorn(entry)) {
+					if (StackTotal(entry) < count) {
+						return StripEntry::NoEntry;  // the piece's own entry no longer holds it: never a spare instead
+					}
+					index = static_cast<std::uint32_t>(m);
+					return StripEntry::Found;
+				}
+			}
 		}
 		return found ? StripEntry::Found : StripEntry::NoEntry;
 	}

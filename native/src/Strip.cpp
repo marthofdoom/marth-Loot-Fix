@@ -89,9 +89,24 @@ namespace swl::strip
 			return CarriedOf(game::Ptr(actor, game::kRefr_Inventory), p.object, p.instance, pairWorn);
 		}
 
+		// Just before the unequip, under the lock: which entry holds the worn piece (fix round 5, review finding 1). Taken
+		// per piece, not in FindHidden: an earlier piece's removal may have emptied an entry and moved the ones after it.
+		WornMark MarkNow(void* actor, const Piece& p)
+		{
+			engine::InventoryLock lock(actor);
+			WornMark              mark;
+			MarkWorn(game::Ptr(actor, game::kRefr_Inventory), p.object, p.instance, mark);
+			return mark;
+		}
+
 		// After the unequip: the stack handle of the entry that held the worn piece, referenced (0x63CF10, as the
 		// per-entry removal step makes it under the list's lock, 0xB8F598). The unequip leaves the entry where it was:
-		// the engine's own per-entry step unequips at 0xB67191 and goes on with the same entry pointer (0xB6721E).
+		// the engine's own per-entry step unequips at 0xB67191 and goes on with the same entry pointer (0xB6720C,
+		// 0xB6721E). The entry named is the one MarkNow found worn (fix round 5): the removal takes the first entry the
+		// engine counts equal to the named one, so naming an earlier never-worn spare that differs from the piece would
+		// delete the spare and leave the piece. Only when that entry cannot be found again (merged away, or moved with a
+		// new stacks array) or is still worn does FindStripEntry fall back to the first entry of the pair holding the
+		// count, unworn preferred.
 		//
 		// Why a handle (READ): without one, TESObjectREFR::RemoveItem matches entries by {object, instance} when the
 		// request names an instance (0xB7C5E4 -> 0xB89FD0) and by object alone when it does not (0xB7C642 -> 0xB8A8C0,
@@ -104,12 +119,12 @@ namespace swl::strip
 		// then whatever entry the removal takes is one the engine treats as the same item, and the piece is no longer
 		// worn. A worn entry holding more than one copy, still worn, is refused: the removal's own step would unequip
 		// and the request names one copy of a stack the engine treats as one worn item (0xB67191).
-		StripEntry MakeHandle(void* actor, const Piece& p, std::uint32_t& handle)
+		StripEntry MakeHandle(void* actor, const Piece& p, const WornMark& mark, std::uint32_t& handle)
 		{
 			engine::InventoryLock lock(actor);
 			void* const         list = game::Ptr(actor, game::kRefr_Inventory);
 			std::uint32_t       index = 0;
-			const StripEntry    found = FindStripEntry(list, p.object, p.instance, p.count, index);
+			const StripEntry    found = FindStripEntry(list, p.object, p.instance, p.count, index, &mark);
 			if (found != StripEntry::Found) {
 				return found;
 			}
@@ -132,9 +147,10 @@ namespace swl::strip
 			const engine::ObjectPair pair{ p.object, p.instance };
 			// Off first, as TESObjectREFR::RemoveItem would do itself for a whole worn stack (0xB67191), so the body's
 			// 3D and mask follow the engine's own unequip path.
+			const WornMark mark = MarkNow(actor, p);
 			engine::g.unequip(*engine::g.equipManager, actor, &pair, nullptr, false, false, true, false, nullptr);
 			std::uint32_t    handle = game::kNoHandle;
-			const StripEntry made = MakeHandle(actor, p, handle);
+			const StripEntry made = MakeHandle(actor, p, mark, handle);
 			bool             gone = false;
 			if (made == StripEntry::Found) {
 				bool                wornBefore = false;

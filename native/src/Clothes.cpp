@@ -343,7 +343,8 @@ namespace swl::clothes
 				LogClothes(job, worn);
 				return true;
 			}
-			if ((job.tries - job.stripTry) % kEquipEvery == 0) {
+			// Not on the strip-decision frame itself (fix round 5): Decide already equipped this frame; first retry at +15.
+			if (job.tries != job.stripTry && (job.tries - job.stripTry) % kEquipEvery == 0) {
 				EquipCarried(actor);  // the engine did not take the equip yet (death still being processed)
 			}
 			return false;
@@ -398,8 +399,12 @@ namespace swl::clothes
 		PopDeaths();
 		std::size_t kept = 0;
 		for (std::size_t i = 0; i < g_jobs.size(); ++i) {
-			if (!Step(g_jobs[i])) {
-				g_jobs[kept++] = g_jobs[i];
+			Job& job = g_jobs[i];
+			if (!Step(job)) {
+				g_jobs[kept++] = job;
+			} else if (!job.seenDead && g_settings.logChecks) {
+				// For the self-test (fix round 5): the dying tail outlasted the job, so the line above was never written.
+				log::Line("dying %08X life1>=%u (job ended while dying)", job.id, job.tries);
 			}
 		}
 		g_jobs.resize(kept);
