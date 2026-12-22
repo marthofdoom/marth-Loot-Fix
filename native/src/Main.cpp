@@ -1,37 +1,82 @@
+// marth Loot Fix: worn gear on dead humans is lootable and the body is drawn whole (Docs/PLAN-V1.md).
+//
+// SFSEPlugin_Load reads the INI, checks every seat, called function, global and engine range against the game, and
+// prepares the patches; it writes nothing. At PostDataLoad (all SFSE plugins and all game data are loaded) it resolves
+// the game data, looks for mods that do the same job, checks the code once more and then installs all six seats,
+// or none.
 #include "AddressLibrary.h"
+#include "Clothes.h"
+#include "Eligible.h"
+#include "Engine.h"
+#include "Events.h"
+#include "Game.h"
 #include "Log.h"
+#include "Loot.h"
+#include "MaskFix.h"
 #include "Patch.h"
-#include "Probes.h"
-#include "Report.h"
 #include "Seats.h"
+#include "SellPerk.h"
+#include "Settings.h"
 #include "Version.h"
 
 #include <Windows.h>
+#include <ShlObj.h>
 
 #include "PluginAPI.h"
 
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
-// Stage 1: a probe. It observes and logs; it never changes what the game does.
 namespace
 {
 	using namespace swl;
 
+	constexpr std::uint32_t kActorTypeHuman = 0x0025E194;  // KYWD in Starfield.esm
+	constexpr std::uint32_t kHumanRace = 0x0000347D;       // RACE in Starfield.esm
+
 	struct PlannedWrite
 	{
-		std::uint8_t* at;
-		std::uint8_t  original[patch::kPatchSize];
-		std::uint8_t  replacement[patch::kPatchSize];
+		std::uint8_t* at = nullptr;
+		std::uint8_t  original[patch::kPatchSize]{};
+		std::uint8_t  replacement[patch::kPatchSize]{};
 	};
 
-	bool Refuse(const char* reason)
+	// Per seat in the branch pool: an absolute jump to our function, then (entry seats) the gateway that runs the
+	// displaced bytes and jumps back.
+	constexpr std::size_t kNearJump = 16;
+	constexpr std::size_t kNearGateway = 32;
+	constexpr std::size_t kNearSize = kNearJump + kNearGateway;
+	static_assert(patch::kAbsoluteJumpSize <= kNearJump && patch::kGatewaySize <= kNearGateway);
+
+	struct State
 	{
-		log::Line("****************************************************************");
-		log::Line("*** STARFIELD WORN LOOT PROBE IS OFF: %s", reason);
-		log::Line("*** Nothing was patched. The game runs as if this plugin were not installed.");
-		log::Line("****************************************************************");
+		ImageView                image;
+		AddressLibrary           library;
+		std::uint8_t*            libraryData = nullptr;
+		PlannedWrite             writes[kHookCount];
+		bool                     planned = false;  // Load succeeded; PostDataLoad installs
+		bool                     installed = false;
+		const SFSETaskInterface* tasks = nullptr;
+	};
+
+	State g_state;
+
+	std::uintptr_t Base() { return reinterpret_cast<std::uintptr_t>(g_state.image.base); }
+
+	void Loud(const char* reason)
+	{
+		log::Line("**** marth Loot Fix is OFF: %s. Nothing was patched; the game runs as if this plugin were not installed.", reason);
+	}
+
+	bool RefuseAtLoad(const char* reason)
+	{
+		Loud(reason);
+		if (g_state.libraryData) {
+			VirtualFree(g_state.libraryData, 0, MEM_RELEASE);
+			g_state.libraryData = nullptr;
+		}
 		log::Close();  // SFSE may unload a plugin that returns false
 		return false;
 	}
@@ -44,107 +89,192 @@ namespace
 		return { base, nt->OptionalHeader.SizeOfImage };
 	}
 
-	// Reads <game folder>\Data\SFSE\Plugins\versionlib-1-16-244-0.bin into fresh pages.
-	std::uint8_t* ReadAddressLibrary(std::size_t& size)
+	std::wstring GameFolder()
 	{
 		wchar_t     exe[MAX_PATH * 4];
 		const DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
 		if (length == 0 || length == std::size(exe)) {
-			return nullptr;
+			return {};
 		}
 		std::wstring path(exe, length);
 		path.resize(path.find_last_of(L"\\/") + 1);
-		path += L"Data\\SFSE\\Plugins\\";
-		path += kAddressLibraryFile;
-		log::Line("address library: %ls", path.c_str());
+		return path;
+	}
 
-		const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	// Whole file, or false when it cannot be read. Files of over 64 MB are refused.
+	bool ReadWholeFile(const std::wstring& path, std::vector<std::uint8_t>& out)
+	{
+		const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file == INVALID_HANDLE_VALUE) {
-			return nullptr;
+			return false;
 		}
-		std::uint8_t* data = nullptr;
-		LARGE_INTEGER bytes{};
-		if (GetFileSizeEx(file, &bytes) && bytes.QuadPart > 0 && bytes.QuadPart < 64 * 1024 * 1024) {
-			size = static_cast<std::size_t>(bytes.QuadPart);
-			data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		LARGE_INTEGER size{};
+		bool          ok = GetFileSizeEx(file, &size) && size.QuadPart >= 0 && size.QuadPart < 64 * 1024 * 1024;
+		if (ok) {
+			out.resize(static_cast<std::size_t>(size.QuadPart));
 			DWORD done = 0;
-			if (data && (!ReadFile(file, data, static_cast<DWORD>(size), &done, nullptr) || done != size)) {
-				VirtualFree(data, 0, MEM_RELEASE);
-				data = nullptr;
-			}
+			ok = out.empty() || (ReadFile(file, out.data(), static_cast<DWORD>(out.size()), &done, nullptr) && done == out.size());
 		}
 		CloseHandle(file);
+		return ok;
+	}
+
+	std::uint8_t* ReadAddressLibrary(std::size_t& size)
+	{
+		const std::wstring path = GameFolder() + L"Data\\SFSE\\Plugins\\" + kAddressLibraryFile;
+		log::Line("address library: %ls", path.c_str());
+		std::vector<std::uint8_t> bytes;
+		if (!ReadWholeFile(path, bytes) || bytes.empty()) {
+			return nullptr;
+		}
+		auto* data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		if (data) {
+			std::memcpy(data, bytes.data(), bytes.size());
+			size = bytes.size();
+		}
 		return data;
 	}
 
-	// Checks every seat and prints one line for each, even after the first failure.
-	bool VerifyAll(const AddressLibrary& library, const ImageView& image)
+	void ReadSettings()
 	{
-		std::uint32_t bad = 0;
-		for (const Seat& seat : kSeats) {
-			char line[320];
-			bad += VerifySeat(seat, library, image, line, sizeof(line)) ? 0 : 1;
-			log::Line("seat %s [%s]", line, seat.probe);
+		g_settings = DefaultSettings();
+		const std::wstring        path = GameFolder() + L"Data\\SFSE\\Plugins\\marthLootFix.ini";
+		std::vector<std::uint8_t> bytes;
+		if (!ReadWholeFile(path, bytes)) {
+			log::Line("settings: %ls not found, using the defaults", path.c_str());
+			return;
 		}
-		log::Line("seats: %u checked, %u refused", static_cast<std::uint32_t>(kSeatCount), bad);
+		std::vector<std::string> problems;
+		ParseIni(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), g_settings, problems);
+		log::Line("settings: read %ls", path.c_str());
+		for (const std::string& problem : problems) {
+			log::Line("settings: %s", problem.c_str());
+		}
+	}
+
+	std::string Join(const std::vector<std::string>& names)
+	{
+		std::string out;
+		for (const std::string& n : names) {
+			out += (out.empty() ? "" : ",") + n;
+		}
+		return out.empty() ? "(none)" : out;
+	}
+
+	void LogSettings()
+	{
+		const Settings& s = g_settings;
+		log::Line("settings: bEnabled=%d bTakeAllTakesWornGear=%d bGiveClothes=%d bLogChecks=%d", s.enabled, s.takeAllTakesWornGear, s.giveClothes,
+			s.logChecks);
+		for (std::uint32_t p = 0; p < kPoolCount; ++p) {
+			std::string ids;
+			for (const std::uint32_t id : s.pools[p]) {
+				char text[16];
+				std::snprintf(text, sizeof(text), "%s%08X", ids.empty() ? "" : ",", id);
+				ids += text;
+			}
+			log::Line("settings: %s=%s", kPoolKeys[p], ids.empty() ? "(empty)" : ids.c_str());
+		}
+		log::Line("settings: sRivalDlls=%s sRivalPlugins=%s", Join(s.rivalDlls).c_str(), Join(s.rivalPlugins).c_str());
+	}
+
+	// Seats, called functions and globals; then the engine ranges. One line each, even after the first failure.
+	// `again`: the check after data load, of the six patch sites and the ranges only, with only failures logged.
+	// (The called functions are not patched by this plugin; they were checked at load.)
+	bool VerifyAll(bool again)
+	{
+		const bool    quiet = again;
+		std::uint32_t bad = 0;
+		std::uint32_t seats = 0;
+		char          line[400];
+		for (const Seat& seat : kSeats) {
+			if (again && &seat - kSeats >= kHookCount) {
+				break;
+			}
+			++seats;
+			const bool ok = VerifySeat(seat, g_state.library, g_state.image, line, sizeof(line));
+			bad += ok ? 0 : 1;
+			if (!ok || !quiet) {
+				log::Line("seat %s", line);
+			}
+		}
+		for (const Range& range : kRanges) {
+			const bool ok = VerifyRange(range, g_state.library, g_state.image, line, sizeof(line));
+			bad += ok ? 0 : 1;
+			if (!ok || !quiet) {
+				log::Line("%s", line);
+			}
+		}
+		log::Line("checks: %u seats and %u ranges, %u refused", seats, static_cast<std::uint32_t>(kRangeCount), bad);
 		return bad == 0;
 	}
 
-	// Per stub seat: a near jump to the asm stub, and for Entry seats a gateway with the displaced bytes.
-	constexpr std::size_t kNearJump = 16;
-	constexpr std::size_t kNearGateway = 32;
-	constexpr std::size_t kNearSize = kNearJump + kNearGateway;
-	static_assert(patch::kAbsoluteJumpSize <= kNearJump && patch::kGatewaySize <= kNearGateway);
-
-	const char* Plan(const ImageView& image, std::uint8_t* near_, PlannedWrite (&writes)[kHookSeatCount])
+	struct HookTarget
 	{
-		const auto address = [&](std::uint32_t rva) { return reinterpret_cast<std::uint64_t>(image.base) + rva; };
+		void*  function;
+		void** original;  // receives the callee (call site) or the gateway (entry)
+	};
 
-		for (std::uint32_t i = 0; i < kHookSeatCount; ++i) {
-			const Seat&   seat = kSeats[i];
-			PlannedWrite& write = writes[i];
-			write.at = const_cast<std::uint8_t*>(image.base) + seat.rva + seat.offset;
-			std::memcpy(write.original, write.at, sizeof(write.original));
+	HookTarget TargetOf(std::uint32_t seat)
+	{
+		switch (seat) {
+		case kSeat_S1:
+		case kSeat_S1b:
+			return { reinterpret_cast<void*>(&loot::CountsWorn), reinterpret_cast<void**>(&loot::g_isArmorRack) };
+		case kSeat_S5:
+			return { reinterpret_cast<void*>(&mask::Hook), reinterpret_cast<void**>(&mask::g_original) };
+		case kSeat_S9:
+			return { reinterpret_cast<void*>(&loot::RemoveItem), reinterpret_cast<void**>(&loot::g_removeItem) };
+		case kSeat_S7:
+			return { reinterpret_cast<void*>(&clothes::DropRoll), reinterpret_cast<void**>(&clothes::g_dropRoll) };
+		case kSeat_S6:
+			return { reinterpret_cast<void*>(&loot::TakeAllItem), reinterpret_cast<void**>(&loot::g_takeAllItem) };
+		default:
+			return { nullptr, nullptr };
+		}
+	}
 
-			std::uint8_t* jump = near_ + i * kNearSize;
-			std::uint64_t observer = 0;
-			if (i == kSeat_ItemOwner) {
-				g_swlOriginalItemOwner = reinterpret_cast<void* (*)(void*)>(address(seat.targetRva));
-				observer = reinterpret_cast<std::uint64_t>(&SwlItemOwner);
-			} else {
-				observer = g_swlStubs[i];
-				if (seat.kind == Kind::Entry) {
-					std::uint8_t* gateway = jump + kNearJump;
-					std::uint8_t  displaced[patch::kPatchSize];
-					std::memcpy(displaced, seat.bytes, sizeof(displaced));
-					patch::WriteGateway(gateway, displaced, address(seat.rva + seat.offset) + patch::kPatchSize);
-					g_swlNext[i] = reinterpret_cast<std::uint64_t>(gateway);
-				} else {
-					g_swlNext[i] = address(seat.targetRva);
-				}
+	const char* Plan(std::uint8_t* near_)
+	{
+		for (std::uint32_t i = 0; i < kHookCount; ++i) {
+			const Seat&      seat = kSeats[i];
+			PlannedWrite&    write = g_state.writes[i];
+			const HookTarget target = TargetOf(i);
+			if (patch::TouchesForbiddenSlot(seat.At(), patch::kPatchSize) || !target.function) {
+				return "internal error: a seat has no hook or touches the mask vtable slot";
 			}
-			patch::WriteAbsoluteJump(jump, observer);
+			write.at = const_cast<std::uint8_t*>(g_state.image.base) + seat.At();
+			std::memcpy(write.original, seat.bytes, sizeof(write.original));
 
-			std::uint8_t code[patch::kPatchSize];
-			if (!patch::BuildRelative(code, seat.kind == Kind::Entry ? 0xE9 : 0xE8, reinterpret_cast<std::uint64_t>(write.at),
+			std::uint8_t* const jump = near_ + i * kNearSize;
+			patch::WriteAbsoluteJump(jump, reinterpret_cast<std::uint64_t>(target.function));
+			if (seat.kind == Kind::Entry) {
+				std::uint8_t* const gateway = jump + kNearJump;
+				patch::WriteGateway(gateway, write.original, Base() + seat.At() + patch::kPatchSize);
+				*target.original = gateway;
+			} else {
+				*target.original = reinterpret_cast<void*>(Base() + seat.targetRva);
+			}
+			if (!patch::BuildRelative(write.replacement, seat.kind == Kind::Entry ? 0xE9 : 0xE8, reinterpret_cast<std::uint64_t>(write.at),
 					reinterpret_cast<std::uint64_t>(jump))) {
 				return "SFSE's branch pool is too far from the game code";
 			}
-			std::memcpy(write.replacement, code, sizeof(code));
 		}
 		return nullptr;
 	}
 
 	// All or nothing. `stuck` is set when a failed install could not be fully undone.
-	bool Install(const PlannedWrite (&writes)[kHookSeatCount], bool& stuck)
+	bool Install(bool& stuck)
 	{
-		for (std::uint32_t i = 0; i < kHookSeatCount; ++i) {
-			if (patch::ReplaceBytes(writes[i].at, writes[i].original, writes[i].replacement, patch::kPatchSize)) {
+		for (std::uint32_t i = 0; i < kHookCount; ++i) {
+			const PlannedWrite& w = g_state.writes[i];
+			if (patch::ReplaceBytes(w.at, w.original, w.replacement, patch::kPatchSize, Base())) {
 				continue;
 			}
 			log::Line("could not write seat %s, undoing the earlier ones", kSeats[i].name);
 			for (std::uint32_t j = i; j-- > 0;) {
-				if (!patch::ReplaceBytes(writes[j].at, writes[j].replacement, writes[j].original, patch::kPatchSize)) {
+				const PlannedWrite& u = g_state.writes[j];
+				if (!patch::ReplaceBytes(u.at, u.replacement, u.original, patch::kPatchSize, Base())) {
 					log::Line("!!!! could not undo seat %s", kSeats[j].name);
 					stuck = true;
 				}
@@ -154,37 +284,157 @@ namespace
 		return true;
 	}
 
+	// A keyword from a default-object slot, or null when the slot holds no keyword.
+	void* SlotKeyword(SeatIndex slot)
+	{
+		void* const form = *engine::Slot(slot);
+		return form && game::FormType(form) == game::kType_Keyword ? form : nullptr;
+	}
+
+	const char* ResolveGameData(char* why, std::size_t whySize)
+	{
+		g_refs = {};
+		g_refs.player = engine::Slot(kData_Player);
+		g_refs.player2 = engine::Slot(kData_Player2);
+		void** const targets[] = { &g_refs.suit, &g_refs.helmet, &g_refs.pack, &g_refs.body, &g_refs.head };
+		const SeatIndex slots[] = { kData_KeywordSuit, kData_KeywordHelmet, kData_KeywordPack, kData_KeywordBodyApparel, kData_KeywordHeadApparel };
+		for (std::size_t i = 0; i < std::size(slots); ++i) {
+			*targets[i] = SlotKeyword(slots[i]);
+			if (!*targets[i]) {
+				std::snprintf(why, whySize, "%s does not hold a keyword after data load", kSeats[slots[i]].name);
+				return why;
+			}
+		}
+		void* const human = engine::g.lookupForm(kActorTypeHuman);
+		if (!human || game::FormType(human) != game::kType_Keyword) {
+			std::snprintf(why, whySize, "keyword ActorTypeHuman %08X was not found", kActorTypeHuman);
+			return why;
+		}
+		g_refs.humanKeyword = human;
+		return nullptr;
+	}
+
+	bool PluginsTxtActive(const std::string& plugin)
+	{
+		PWSTR local = nullptr;
+		if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &local))) {
+			CoTaskMemFree(local);
+			return false;
+		}
+		const std::wstring path = std::wstring(local) + L"\\Starfield\\Plugins.txt";
+		CoTaskMemFree(local);
+		std::vector<std::uint8_t> bytes;
+		return ReadWholeFile(path, bytes) && PluginsTxtHasActive(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), plugin);
+	}
+
+	// Docs/PLAN-V1.md 3.11, layers 1 and 2. Layer 3 is the code check that follows.
+	const char* FindRival(char* why, std::size_t whySize)
+	{
+		for (const std::string& dll : g_settings.rivalDlls) {
+			if (GetModuleHandleA(dll.c_str())) {
+				std::snprintf(why, whySize, "%s is loaded, a mod that does the same job (sRivalDlls)", dll.c_str());
+				return why;
+			}
+		}
+		for (const std::string& plugin : g_settings.rivalPlugins) {
+			const bool engine = sellperk::IsPluginLoaded(plugin.c_str());
+			if (engine || PluginsTxtActive(plugin)) {
+				std::snprintf(why, whySize, "%s is %s, a mod that does the same job (sRivalPlugins)", plugin.c_str(),
+					engine ? "loaded" : "active in Plugins.txt");
+				return why;
+			}
+		}
+		void* const race = engine::g.lookupForm(kHumanRace);
+		void* const showWorn = SlotKeyword(kData_KeywordShowWorn);
+		if (!race || game::FormType(race) != game::kType_Race || !showWorn) {
+			std::snprintf(why, whySize, "HumanRace %08X or ShowWornItemsKeyword was not found after data load", kHumanRace);
+			return why;
+		}
+		if (game::HasKeyword(race, game::kRace_Keywords, showWorn)) {
+			std::snprintf(why, whySize, "HumanRace already carries ShowWornItemsKeyword: another plugin makes worn gear lootable");
+			return why;
+		}
+		return nullptr;
+	}
+
 	struct FrameTask final : SFSETaskInterface::ITaskDelegate
 	{
-		void Run() override { probes::OnFrame(); }
+		void Run() override
+		{
+			events::Drain();
+			clothes::RunClothesJob();  // first: a new body is stripped before the repair job stores a mask for it
+			mask::RunRepairJob();
+			sellperk::OnFrame();
+		}
 		void Destroy() override {}
 	};
 
-	FrameTask                g_frameTask;
-	const SFSETaskInterface* g_tasks = nullptr;
+	FrameTask g_frameTask;
+
+	void FreeLibrary_()
+	{
+		if (g_state.libraryData) {
+			VirtualFree(g_state.libraryData, 0, MEM_RELEASE);
+			g_state.libraryData = nullptr;
+		}
+	}
+
+	void OnDataLoaded()
+	{
+		if (!g_state.planned) {
+			return;
+		}
+		g_state.planned = false;  // once
+		char        why[400];
+		const char* reason = ResolveGameData(why, sizeof(why));
+		if (!reason) {
+			reason = FindRival(why, sizeof(why));
+		}
+		if (!reason) {
+			// Another plugin may have patched our seats or the engine code we rely on during its own load.
+			log::Line("checks again after data load:");
+			if (!VerifyAll(true)) {
+				reason = "a seat or an engine range changed after this plugin loaded, see the REFUSED line above";
+			}
+		}
+		FreeLibrary_();
+		if (reason) {
+			Loud(reason);
+			return;
+		}
+
+		if (g_settings.giveClothes && clothes::ResolvePools() == 0) {
+			g_settings.giveClothes = false;
+			log::Line("!!!! clothes: sClothes_Default has no usable form, so no clothes are given at death (bGiveClothes is now 0)");
+		}
+		sellperk::Resolve();
+
+		bool stuck = false;
+		if (!Install(stuck)) {
+			if (stuck) {
+				log::Line("!!!! SOME PATCHES ARE STILL IN PLACE AND COULD NOT BE UNDONE. Quit and restart the game.");
+			}
+			Loud("writing the patches failed");
+			return;
+		}
+		g_state.installed = true;
+		for (std::uint32_t i = 0; i < kHookCount; ++i) {
+			log::Line("installed %s at 0x%X", kSeats[i].name, kSeats[i].At());
+		}
+		if (g_state.tasks) {
+			g_state.tasks->AddTaskPermanent(&g_frameTask);
+		} else {
+			log::Line("!!!! no SFSE task interface: no hidden-gear strip, no clothes, no mask repair");
+		}
+		log::Line("marth Loot Fix READY: all %u seats installed, %u engine ranges vanilla, clothes %s, take all %s worn gear, check lines %s",
+			static_cast<std::uint32_t>(kHookCount), static_cast<std::uint32_t>(kRangeCount), g_settings.giveClothes ? "on" : "off",
+			g_settings.takeAllTakesWornGear ? "takes" : "leaves", g_settings.logChecks ? "on" : "off");
+	}
 
 	void OnMessage(SFSEMessagingInterface::Message* message)
 	{
-		switch (message->type) {
-		case SFSEMessagingInterface::kMessage_PostPostDataLoad:
-			probes::PushMarker(Marker::DataLoaded);
-			if (g_tasks) {
-				g_tasks->AddTaskPermanent(&g_frameTask);
-				g_tasks = nullptr;  // once only
-			}
-			break;
-		case SFSEMessagingInterface::kMessage_PreSaveGame:
-			probes::PushMarker(Marker::SaveStarting);
-			break;
-		case SFSEMessagingInterface::kMessage_PreLoadGame:
-			probes::PushMarker(Marker::LoadStarting);
-			break;
-		case SFSEMessagingInterface::kMessage_PostLoadGame:
-			probes::PushMarker(Marker::LoadFinished);
-			probes::OnLoadFinished();
-			break;
-		default:
-			break;
+		if (message && message->type == SFSEMessagingInterface::kMessage_PostDataLoad) {
+			OnDataLoaded();
 		}
 	}
 }
@@ -192,9 +442,9 @@ namespace
 extern "C" __declspec(dllexport) SFSEPluginVersionData SFSEPlugin_Version = {
 	SFSEPluginVersionData::kVersion,
 	swl::kPluginVersion,
-	SWL_PLUGIN_NAME,
-	SWL_PLUGIN_AUTHOR,
-	0,  // not address independent: exactly the version listed below, although we do use the address library
+	LOOTFIX_PLUGIN_NAME,
+	LOOTFIX_PLUGIN_AUTHOR,
+	0,  // not address independent: exactly the version listed below, although the address library is used
 	0,  // not structure independent
 	{ swl::kGameVersionPacked, 0 },
 	0,
@@ -202,87 +452,73 @@ extern "C" __declspec(dllexport) SFSEPluginVersionData SFSEPlugin_Version = {
 	0,
 };
 
-// Returning false tells SFSE the plugin did not load. That is only done while nothing of ours is reachable
-// from the game: no patch written, no listener, no thread.
+// Returns false only while nothing of ours is reachable from the game: no patch, no listener, no task.
 extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 {
-	if (!log::Open()) {
-		OutputDebugStringA("Starfield Worn Loot probe: cannot open its log file, not loading\n");
-		return false;  // a probe without a log is useless
+	FreeLibrary_();
+	g_state = State{};
+	if (!log::Open(L"marthLootFix")) {
+		OutputDebugStringA("marth Loot Fix: cannot open its log file, not loading\n");
+		return false;
 	}
 
 	const std::uint32_t game = sfse->runtimeVersion;
-	log::Line("%s %s, SFSE %08X", SWL_PLUGIN_NAME, SWL_VERSION_TEXT, sfse->sfseVersion);
+	log::Line("%s %s, SFSE %08X", LOOTFIX_PLUGIN_NAME, LOOTFIX_VERSION_TEXT, sfse->sfseVersion);
 	log::Line("game version %u.%u.%u.%u (%08X), built for %u.%u.%u.%u", game >> 24, (game >> 16) & 0xFF, (game >> 4) & 0xFFF, game & 0xF, game,
 		kGameVersion[0], kGameVersion[1], kGameVersion[2], kGameVersion[3]);
+	ReadSettings();
+	LogSettings();
+	if (!g_settings.enabled) {
+		log::Line("bEnabled=0 in marthLootFix.ini: nothing is installed");
+		return true;
+	}
 	if (game != kGameVersionPacked) {
-		return Refuse("wrong game version");
+		return RefuseAtLoad("wrong game version");
 	}
 
-	std::size_t   librarySize = 0;
-	std::uint8_t* libraryData = ReadAddressLibrary(librarySize);
-	if (!libraryData) {
-		return Refuse("the address library file is missing or unreadable");
+	std::size_t librarySize = 0;
+	g_state.libraryData = ReadAddressLibrary(librarySize);
+	if (!g_state.libraryData) {
+		return RefuseAtLoad("the address library file is missing or unreadable");
 	}
-	AddressLibrary library;
-	if (const char* error = library.Load(libraryData, librarySize, kGameVersion)) {
+	if (const char* error = g_state.library.Load(g_state.libraryData, librarySize, kGameVersion)) {
 		log::Line("address library: %s", error);
-		VirtualFree(libraryData, 0, MEM_RELEASE);
-		return Refuse("the address library file is not usable");
+		return RefuseAtLoad("the address library file is not usable");
 	}
-	log::Line("address library: format 5, %u ids", library.Count());
+	log::Line("address library: format 5, %u ids", g_state.library.Count());
 
-	const ImageView image = GameImage();
-	const bool      verified = VerifyAll(library, image);
-	VirtualFree(libraryData, 0, MEM_RELEASE);
-	if (!verified) {
-		return Refuse("a seat check failed, see the REFUSED lines above");
+	g_state.image = GameImage();
+	if (!VerifyAll(false)) {
+		return RefuseAtLoad("a check failed, see the REFUSED line above");
 	}
+	engine::Resolve(Base());
 
 	const PluginHandle handle = sfse->GetPluginHandle();
 	const auto*        trampoline = static_cast<const SFSETrampolineInterface*>(sfse->QueryInterface(kInterface_Trampoline));
-	if (!trampoline) {
-		return Refuse("SFSE gave no trampoline interface");
+	const auto*        messaging = static_cast<const SFSEMessagingInterface*>(sfse->QueryInterface(kInterface_Messaging));
+	g_state.tasks = static_cast<const SFSETaskInterface*>(sfse->QueryInterface(kInterface_Task));
+	if (!trampoline || !messaging) {
+		return RefuseAtLoad("SFSE gave no trampoline or messaging interface");
 	}
-	constexpr std::size_t kPoolBytes = kNearSize * kHookSeatCount + 15;
+	constexpr std::size_t kPoolBytes = kNearSize * kHookCount + 15;
 	void*                 pool = trampoline->AllocateFromBranchPool(handle, kPoolBytes);
 	if (!pool || !patch::IsWritableCode(pool, kPoolBytes)) {
-		return Refuse("SFSE's branch pool is full or not writable");
+		return RefuseAtLoad("SFSE's branch pool is full or not writable");
 	}
-	auto* near_ = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(pool) + 15) & ~std::uintptr_t{ 15 });
-
-	probes::Init(image);
-	static PlannedWrite writes[kHookSeatCount];
-	if (const char* error = Plan(image, near_, writes)) {
-		return Refuse(error);
+	auto* const near_ = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(pool) + 15) & ~std::uintptr_t{ 15 });
+	if (const char* error = Plan(near_)) {
+		return RefuseAtLoad(error);
 	}
 
-	// From here on the DLL must never be unloaded.
+	// From here on the DLL must never be unloaded: the branch pool points into it.
 	HMODULE self = nullptr;
 	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&SFSEPlugin_Load), &self)) {
-		return Refuse("the plugin could not pin itself in memory");
+		return RefuseAtLoad("the plugin could not pin itself in memory");
 	}
-	bool stuck = false;
-	if (!Install(writes, stuck)) {
-		if (stuck) {
-			log::Line("!!!! SOME PATCHES ARE STILL IN PLACE. They only pass calls through, but restart the game.");
-			return true;
-		}
-		return Refuse("writing the patches failed; all of them were undone");
+	if (!messaging->RegisterListener(handle, "SFSE", OnMessage)) {
+		return RefuseAtLoad("SFSE did not take the message listener");
 	}
-	for (std::uint32_t i = 0; i < kHookSeatCount; ++i) {
-		log::Line("installed %s at 0x%X (pass-through)", kSeats[i].name, kSeats[i].rva + kSeats[i].offset);
-	}
-
-	g_tasks = static_cast<const SFSETaskInterface*>(sfse->QueryInterface(kInterface_Task));
-	const auto* messaging = static_cast<const SFSEMessagingInterface*>(sfse->QueryInterface(kInterface_Messaging));
-	if (!g_tasks || !messaging || !messaging->RegisterListener(handle, "SFSE", OnMessage)) {
-		log::Line("!!!! no SFSE messages or tasks: the P6 corpse check after a load and the mask slot line will be missing");
-	}
-
-	log::Line("PROBE READY: all %u seats installed", static_cast<std::uint32_t>(kHookSeatCount));
-	if (!report::Start(GetCurrentThreadId())) {
-		log::Line("!!!! the log thread did not start: nothing more will be written");
-	}
+	g_state.planned = true;
+	log::Line("all checks passed; the seats are installed once the game data has loaded");
 	return true;
 }

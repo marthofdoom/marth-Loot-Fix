@@ -1,6 +1,6 @@
 #pragma once
 #include "Ring.h"
-#include "Seats.h"
+#include "ProbeSeats.h"
 
 #include <atomic>
 #include <cstdint>

@@ -17,6 +17,26 @@ namespace swl::patch
 		WriteAbsoluteJump(out + kPatchSize, resumeAt);
 	}
 
+	std::uintptr_t AtomicWindow(std::uintptr_t address, std::size_t size)
+	{
+		if (size == 0 || size > 8) {
+			return ~std::uintptr_t{ 0 };
+		}
+		const std::uintptr_t line = address & ~std::uintptr_t{ 63 };
+		if (address + size > line + 64) {
+			return ~std::uintptr_t{ 0 };
+		}
+		// Prefer the aligned qword; otherwise slide inside the line.
+		std::uintptr_t start = address & ~std::uintptr_t{ 7 };
+		if (start + 8 < address + size) {
+			start = address + size - 8;
+		}
+		if (start < line) {
+			start = line;
+		}
+		return start + 8 <= line + 64 ? start : ~std::uintptr_t{ 0 };
+	}
+
 	bool BuildRelative(std::uint8_t (&out)[kPatchSize], std::uint8_t opcode, std::uint64_t from, std::uint64_t to)
 	{
 		const std::int64_t distance = static_cast<std::int64_t>(to - (from + kPatchSize));

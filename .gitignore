@@ -10,3 +10,4 @@ native/build/
 *.7z
 __pycache__/
 /_local/
+tools/sellprice/build/

@@ -129,11 +129,11 @@ int main()
 		patch::WriteAbsoluteJump(jump, g_swlStubs[seat]);
 		std::uint8_t code[5];
 		Check(patch::BuildRelative(code, 0xE9, target, reinterpret_cast<std::uint64_t>(jump)), "reach", seat);
-		Check(patch::ReplaceBytes(&TestTarget, kExpected, code, 5), "write entry", seat);
+		Check(patch::ReplaceBytes(&TestTarget, kExpected, code, 5, 0), "write entry", seat);
 		RunSeat(seat, target, false);
 		Check(g_after.rsp == baseline.rsp && g_after.ret == baseline.ret, "same rsp and return address as without a patch", seat);
-		Check(!patch::ReplaceBytes(&TestTarget, kExpected, code, 5), "a changed seat is not written again", seat);
-		Check(patch::ReplaceBytes(&TestTarget, code, kExpected, 5), "undo entry", seat);
+		Check(!patch::ReplaceBytes(&TestTarget, kExpected, code, 5, 0), "a changed seat is not written again", seat);
+		Check(patch::ReplaceBytes(&TestTarget, code, kExpected, 5, 0), "undo entry", seat);
 
 		// Call-site patch: a small caller whose E8 goes to the stub, which continues in the original callee.
 		g_swlNext[seat] = target;

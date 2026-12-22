@@ -1,17 +1,29 @@
-// Runs on Linux, without the game: checks every seat in Seats.cpp against Starfield.exe and the address
-// library file with the same code the plugin uses, and checks that wrong input is refused.
+// Runs on Linux, without the game. Checks every seat, called function, global and engine range in Seats.cpp against
+// Starfield.exe and the address library with the same code the plugin uses, checks that wrong input is refused, and
+// tests the parts of the plugin that are plain logic: the rule for the dead, Eligible, the S9 entry search, the
+// repair list, the queues, the INI and the suit table.
 #include "AddressLibrary.h"
+#include "Eligible.h"
+#include "Game.h"
+#include "IdTable.h"
+#include "LootSearch.h"
+#include "MaskRule.h"
 #include "Patch.h"
-#include "RateLimit.h"
-#include "Ring.h"
+#include "Queue.h"
+#include "RetryList.h"
+#include "SeatCheck.h"
 #include "Seats.h"
+#include "Settings.h"
+#include "SuitFamily.h"
 #include "Version.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -39,17 +51,15 @@ static T Get(const std::vector<std::uint8_t>& data, std::size_t offset)
 	return value;
 }
 
-int main(int argc, char** argv)
+// ---------------------------------------------------------------- seats against the exe
+
+static void TestSeats(const char* exePath, const char* libPath)
 {
-	if (argc != 3) {
-		std::puts("usage: HostTest <Starfield.exe> <versionlib-1-16-244-0.bin>");
-		return 2;
-	}
-	const auto exe = ReadFile(argv[1]);
-	auto       lib = ReadFile(argv[2]);
+	const auto exe = ReadFile(exePath);
+	auto       lib = ReadFile(libPath);
 	if (exe.size() < 0x1000 || lib.size() < 96) {
-		std::puts("FAIL cannot read the input files");
-		return 1;
+		Check(false, "cannot read the input files");
+		return;
 	}
 
 	// Lay the file out the way Windows would map it.
@@ -72,65 +82,195 @@ int main(int argc, char** argv)
 	const char*    error = library.Load(lib.data(), lib.size(), kGameVersion);
 	Check(!error, error ? error : "address library loads");
 
-	char line[320];
+	char line[400];
 	for (const Seat& seat : kSeats) {
-		const bool ok = VerifySeat(seat, library, view, line, sizeof(line));
-		Check(ok, line);
+		Check(VerifySeat(seat, library, view, line, sizeof(line)), line);
+	}
+	for (const Range& range : kRanges) {
+		Check(VerifyRange(range, library, view, line, sizeof(line)), line);
 	}
 
-	// Kinds must match what Main.cpp and Stubs.asm assume about the order.
+	// Which core equips and which unequips (fix round 1, bug A): the console's EquipItem (0xC3B320) and UnequipItem
+	// (0xC3C070) call the two workers directly, and each core calls the same worker as its console command.
+	{
+		const auto callsAt = [&](std::uint32_t site, std::uint32_t target) {
+			if (site + 5 > imageSize || image[site] != 0xE8) {
+				return false;
+			}
+			std::int32_t rel;
+			std::memcpy(&rel, image.data() + site + 1, 4);
+			return static_cast<std::uint32_t>(static_cast<std::int64_t>(site) + 5 + rel) == target;
+		};
+		// lea reg, [rip + rel32] at `site` names `target` (the console command table is filled this way, 0xBFD90).
+		const auto leaAt = [&](std::uint32_t site, std::uint8_t modrm, std::uint32_t target) {
+			if (site + 7 > imageSize || image[site] != 0x48 || image[site + 1] != 0x8D || image[site + 2] != modrm) {
+				return false;
+			}
+			std::int32_t rel;
+			std::memcpy(&rel, image.data() + site + 3, 4);
+			return static_cast<std::uint32_t>(static_cast<std::int64_t>(site) + 7 + rel) == target;
+		};
+		const auto nameAt = [&](std::uint32_t rva, const char* name) { return rva < imageSize && std::strcmp(reinterpret_cast<const char*>(image.data() + rva), name) == 0; };
+		Check(leaAt(0xC9203, 0x05, 0x4BBE7C8) && nameAt(0x4BBE7C8, "EquipItem") && leaAt(0xC925F, 0x15, 0xC3B320) &&
+		          leaAt(0xC92A2, 0x05, 0x4BBE410) && nameAt(0x4BBE410, "UnequipItem") && leaAt(0xC92FE, 0x15, 0xC3C070),
+			"console command table: EquipItem runs 0xC3B320, UnequipItem runs 0xC3C070");
+		const std::uint32_t equip = kSeats[kFn_Equip].At(), unequip = kSeats[kFn_Unequip].At();
+		Check(callsAt(0xC3BB58, 0x19A47D0) && callsAt(equip + 0x251, 0x19A47D0),
+			"Equip (0x19A20C0) calls the worker of the console's EquipItem (0x19A47D0, at 0x19A2311 and 0xC3BB58)");
+		Check(callsAt(0xC3C3DA, 0x19A66B0) && callsAt(unequip + 0x11F, 0x19A66B0),
+			"Unequip (0x19A2780) calls the worker of the console's UnequipItem (0x19A66B0, at 0x19A289F and 0xC3C3DA)");
+		Check(callsAt(0x19A38BD, unequip) && callsAt(0xB67191, unequip),
+			"the equip toggle (0x19A38BD) and TESObjectREFR::RemoveItem (0xB67191) take worn pieces off through Unequip");
+		Check(callsAt(0x19481DC, equip), "Actor::RemoveItem equips a living actor's next weapon through Equip (0x19481DC)");
+		Check(callsAt(0x19480DB, 0xB66680) && callsAt(0xC1EB18, 0xB665D0),
+			"Actor::RemoveItem's base removal is 0xB66680; the console's RemoveItem builds its request with 0xB665D0");
+		// The console's RemoveItem: request (out, &handle, count, reason 0, destination 0, 0, 0) -> xor r9d, r9d and
+		// three stack arguments from r14, which is 0 on both paths there (0xC1EA8E, 0xC1EAE0), before the call at 0xC1EB18.
+		const std::uint8_t consoleRequest[] = { 0x4C, 0x89, 0x74, 0x24, 0x30, 0x4C, 0x89, 0x74, 0x24, 0x28, 0x4C, 0x89, 0x74, 0x24, 0x20, 0x45, 0x33, 0xC9 };
+		Check(std::memcmp(image.data() + 0xC1EAFA, consoleRequest, sizeof(consoleRequest)) == 0,
+			"the console's RemoveItem passes reason 0 and no destination, drop position or rotation (0xC1EAFA)");
+		// TESObjectREFR::RemoveItem drops into the world only for reasons 3 and 0x2D (0xB674B5 to 0xB674C0).
+		const std::uint8_t dropReasons[] = { 0x8B, 0x40, 0x20, 0x83, 0xF8, 0x03, 0x74, 0x09, 0x83, 0xF8, 0x2D };
+		Check(std::memcmp(image.data() + 0xB674B5, dropReasons, sizeof(dropReasons)) == 0,
+			"TESObjectREFR::RemoveItem drops into the world only for reasons 3 and 0x2D (0xB674B5)");
+
+		// Fix round 2, finding 3: how a removal picks its entries. Without a handle: by {object, instance} when the
+		// request names an instance (0xB7C5E4 -> 0xB89FD0), by object alone when it does not (0xB7C642 -> 0xB8A8C0,
+		// whose loop compares only the object: cmp [rdx+rsi], rcx at 0xB8A933). With a handle: 0xB67AEE -> 0xB89690.
+		// The per-entry visitor makes and releases the entry's handle as the strip does (0xB8F598, 0xB8F690).
+		const std::uint8_t compareObject[] = { 0x48, 0x39, 0x0C, 0x32 };  // cmp [rdx+rsi], rcx
+		Check(callsAt(0xB7C5E4, 0xB89FD0) && callsAt(0xB7C642, 0xB8A8C0) && std::memcmp(image.data() + 0xB8A933, compareObject, sizeof(compareObject)) == 0 &&
+		          callsAt(0xB67AEE, 0xB89690) && callsAt(0xB8974F, 0x63F060),
+			"RemoveItem without a handle and without an instance matches entries by object alone (0xB8A8C0); with a handle it resolves the entry and takes only equal ones (0xB89690, 0x63F060)");
+		Check(callsAt(0xB8F598, kSeats[kFn_MakeItemHandle].At()) && callsAt(0xB8F690, kSeats[kFn_ReleaseItemHandle].At()),
+			"the per-entry removal step makes and releases the entry's stack handle with 0x63CF10 / 0x63D720 (0xB8F598, 0xB8F690)");
+		Check(callsAt(0xB67191, unequip) && image[0xB6721E] == 0x48 && image[0xB6721F] == 0x8B && image[0xB67220] == 0xCB,
+			"the per-entry step unequips (0xB67191) and goes on with the same entry pointer (mov rcx, rbx at 0xB6721E)");
+
+		// Fix round 3, finding 5/6: the mask function returns 0 only when it has no 3D. Past the dead early-out it asks
+		// vfunc +0x560 (the 3D) and, when that is null (cmp [rax], r12 / je at 0x18E56CD), clears dil and returns r15d,
+		// which is 0 on that path (0x18E5715 -> 0x18E6642). Every computed result has bit 1 or bit 8 (0x18E61B4).
+		{
+			const std::uint8_t noThreeD[] = { 0x48, 0x8B, 0x06, 0x48, 0x8D, 0x55, 0xB0, 0x48, 0x8B, 0xCE, 0xFF, 0x90, 0x60, 0x05, 0x00, 0x00, 0x41,
+				0xBE, 0x01, 0x00, 0x00, 0x00, 0x44, 0x89, 0xB5, 0xC8, 0x00, 0x00, 0x00, 0x4C, 0x39, 0x20, 0x74, 0x06, 0x41, 0x0F, 0xB6, 0xFE,
+				0xEB, 0x03, 0x40, 0x32, 0xFF };
+			const std::uint8_t toReturn[] = { 0x40, 0x84, 0xFF, 0x0F, 0x84, 0x24, 0x0F, 0x00, 0x00 };
+			const std::uint8_t returnR15[] = { 0x41, 0x8B, 0xC7 };
+			Check(std::memcmp(image.data() + 0x18E56B0, noThreeD, sizeof(noThreeD)) == 0 && std::memcmp(image.data() + 0x18E5715, toReturn, sizeof(toReturn)) == 0 &&
+			          std::memcmp(image.data() + 0x18E6642, returnR15, sizeof(returnR15)) == 0,
+				"the mask function returns 0 only with no 3D (vfunc +0x560 null at 0x18E56CD, return of r15d = 0 at 0x18E6642)");
+		}
+
+		// Fix round 2, open item R6: every caller of ApplyWornVisibility that can see a corpse stores the mask
+		// function's result first (mov [reg+0x570], reg in the 0x40 bytes before the call), so ApplyWornVisibility's
+		// own cache-0 fallback (0x18E6660: 7 or 0x18 from base-NPC keywords) is not reached for an eligible body with a
+		// second process object. The other callers copy the player's mask onto a preview actor.
+		const std::uint32_t apply = kSeats[kFn_ApplyWornVisibility].At();
+		std::uint32_t       applyCalls = 0;
+		for (std::uint32_t site = 0x1000; site + 5 < imageSize; ++site) {
+			applyCalls += callsAt(site, apply) ? 1u : 0u;
+		}
+		const auto storesBefore = [&](std::uint32_t site) {
+			for (std::uint32_t at = site - 0x40; at + 6 <= site; ++at) {
+				if (image[at] == 0x89 && (image[at + 1] & 0xC0) == 0x80 && image[at + 2] == 0x70 && image[at + 3] == 0x05 && image[at + 4] == 0 && image[at + 5] == 0) {
+					return true;
+				}
+			}
+			return false;
+		};
+		bool writers = true;
+		for (const std::uint32_t site : { 0xB71A69u, 0x195C73Bu, 0x19A23BDu, 0x1A84243u, 0x1A849BDu, 0x1A85226u }) {
+			writers &= callsAt(site, apply) && storesBefore(site);
+		}
+		Check(applyCalls == 16 && writers,
+			"ApplyWornVisibility has 16 direct callers; the six cache writers store the mask before calling it (0xB71A69, 0x195C73B, 0x19A23BD, 0x1A84243, 0x1A849BD, 0x1A85226)");
+	}
+
+	// Kinds must match what Main.cpp assumes about the order.
 	bool order = true;
 	for (std::uint32_t i = 0; i < kSeatCount; ++i) {
 		const Kind kind = kSeats[i].kind;
 		const bool hook = kind == Kind::Entry || kind == Kind::CallSite;
-		order &= hook == (i < kHookSeatCount);
+		order &= hook == (i < kHookCount);
 		order &= !hook || kSeats[i].byteCount == patch::kPatchSize;
+		order &= kind != Kind::CallSite || (kSeats[i].bytes[0] == 0xE8 && kSeats[i].targetId != 0);
+		order &= kind != Kind::CheckCode || kSeats[i].byteCount == 8;
+		order &= i < kFn_WornCount || i >= kData_Player || kind == Kind::CheckCode;
+		order &= i < kData_Player || kind == Kind::CheckData;
 	}
-	order &= kSeats[kSeat_ItemOwner].kind == Kind::CallSite && kSeats[kCheck_PlayerPointer].id == 922868 && kSeats[kCheck_LookupForm].id == 47401;
-	Check(order, "seat order matches the code that indexes it");
+	order &= kSeats[kData_Player].id == 922868 && kSeats[kFn_LookupFormByID].id == 47401 && kSeats[kSeat_S5].rva == 0x18E5650;
+	Check(order, "seat order and kinds match the code that indexes them");
 
-	// No two patches may overlap.
 	bool apart = true;
-	for (std::uint32_t i = 0; i < kHookSeatCount; ++i) {
+	for (std::uint32_t i = 0; i < kHookCount; ++i) {
 		for (std::uint32_t j = 0; j < i; ++j) {
-			const auto a = kSeats[i].rva + kSeats[i].offset;
-			const auto b = kSeats[j].rva + kSeats[j].offset;
-			apart &= (a > b ? a - b : b - a) >= 8;
+			const auto a = kSeats[i].At();
+			const auto b = kSeats[j].At();
+			apart &= (a > b ? a - b : b - a) >= patch::kPatchSize;
 		}
 	}
 	Check(apart, "no two patches overlap");
 
-	// Starfield Engine Fixes replaces this vtable slot and needs to find the vanilla pointer there.
+	// Every patch can be written with one 8-byte store.
+	bool atomic = true;
+	for (std::uint32_t i = 0; i < kHookCount; ++i) {
+		const std::uintptr_t at = 0x140000000ull + kSeats[i].At();
+		const std::uintptr_t w = patch::AtomicWindow(at, patch::kPatchSize);
+		atomic &= w != ~std::uintptr_t{ 0 } && w <= at && w + 8 >= at + 5 && (w & ~std::uintptr_t{ 63 }) == ((w + 7) & ~std::uintptr_t{ 63 });
+	}
+	Check(atomic, "every seat fits an 8-byte window inside one cache line (written in one locked store)");
+
+	// The ranges hold vanilla engine code; S1 sits inside the LootableCount range on purpose (checked before writing).
 	{
-		constexpr std::uint32_t kMaskSlot = 0x4CB9BE8;
-		const Seat&             slot = kSeats[kCheck_MaskSlot];
-		bool                    free = slot.kind == Kind::CheckData && slot.rva + slot.offset == kMaskSlot;
-		for (std::uint32_t i = 0; i < kHookSeatCount; ++i) {
-			const auto at = kSeats[i].rva + kSeats[i].offset;
-			free &= at + patch::kPatchSize <= kMaskSlot || at >= kMaskSlot + 8;
+		const Range& r = kRanges[kRange_WornClause];
+		Check(kSeats[kSeat_S1].At() >= r.At() && kSeats[kSeat_S1].At() + 5 <= r.At() + r.size, "S1 lies inside the LootableCount range");
+		Check(kRanges[kRange_DeadEarlyOut].At() == 0x18E5680 && kRanges[kRange_DeadEarlyOut].size == 0x30 && kRanges[kRange_ShownInUI].At() == 0x1732205 &&
+				  kRanges[kRange_ShownInUI].size == 0x5D && r.At() == 0x17323A8 && r.size == 0xC8,
+			"ranges: 0x18E5680-0x18E56B0, 0x17323A8-0x1732470, 0x1732205-0x1732262");
+	}
+
+	// Starfield Engine Fixes replaces this vtable slot and needs to find the vanilla pointer there. The build fails if
+	// any seat or range of ours reaches it, or if any entry names its id.
+	{
+		bool free = patch::TouchesForbiddenSlot(0x4CB9BE8, 1) && patch::TouchesForbiddenSlot(0x4CB9BE4, 5) && !patch::TouchesForbiddenSlot(0x4CB9BE0, 8) &&
+		            !patch::TouchesForbiddenSlot(0x4CB9BF0, 5);
+		for (const Seat& seat : kSeats) {
+			free &= seat.id != 451614 && (seat.kind == Kind::CheckData || !patch::TouchesForbiddenSlot(seat.At(), seat.byteCount));
 		}
-		Check(free, "no patch touches the mask vtable slot 0x4CB9BE8");
-		auto& byte = image[kMaskSlot];
-		byte ^= 1;
-		Check(VerifySeat(slot, library, view, line, sizeof(line)), "a mask slot replaced by another plugin is accepted");
-		byte ^= 1;
+		for (const Range& range : kRanges) {
+			free &= !patch::TouchesForbiddenSlot(range.At(), range.size);
+		}
+		std::uint64_t slot = 0;
+		std::memcpy(&slot, image.data() + patch::kForbiddenMaskSlotRva, sizeof(slot));
+		free &= slot == 0x1418E5650ull;  // on disk the slot holds the vanilla mask function
+		Check(free, "no seat or range touches the mask vtable slot 0x4CB9BE8 (Engine Fixes owns it)");
 	}
 
 	// --- things that must be refused ---
-	for (const std::uint32_t i : { std::uint32_t{ kSeat_S1_WornSubtract }, std::uint32_t{ kSeat_LootableCount } }) {
-		auto& byte = image[kSeats[i].rva + kSeats[i].offset + 1];
+	for (const std::uint32_t i : { std::uint32_t{ kSeat_S1 }, std::uint32_t{ kSeat_S5 }, std::uint32_t{ kFn_WornCount } }) {
+		auto& byte = image[kSeats[i].At() + 1];
 		byte ^= 1;
 		Check(!VerifySeat(kSeats[i], library, view, line, sizeof(line)), line);
 		byte ^= 1;
 	}
+	for (const Range& range : kRanges) {
+		auto& byte = image[range.At() + range.size - 1];
+		byte ^= 0x40;
+		Check(!VerifyRange(range, library, view, line, sizeof(line)), line);
+		byte ^= 0x40;
+	}
 	{
-		Seat wrong = kSeats[kSeat_LootableCount];
+		Seat wrong = kSeats[kSeat_S9];
 		wrong.id += 1;
 		Check(!VerifySeat(wrong, library, view, line, sizeof(line)), line);
 		wrong.id = 0xFFFFFFFF;
 		Check(!VerifySeat(wrong, library, view, line, sizeof(line)), line);
+		Seat call = kSeats[kSeat_S7];
+		call.targetRva += 1;
+		Check(!VerifySeat(call, library, view, line, sizeof(line)), line);
 		const ImageView small{ image.data(), 0x1000 };
-		Check(!VerifySeat(kSeats[kSeat_LootableCount], library, small, line, sizeof(line)), line);
+		Check(!VerifySeat(kSeats[kSeat_S9], library, small, line, sizeof(line)), line);
+		Check(!VerifyRange(kRanges[0], library, small, line, sizeof(line)), line);
 	}
 	{
 		AddressLibrary other;
@@ -150,64 +290,558 @@ int main(int argc, char** argv)
 	// --- byte builders ---
 	{
 		std::uint8_t code[5];
-		Check(patch::BuildRelative(code, 0xE8, 0x173245E, 0xF38600) && std::memcmp(code, kSeats[kSeat_S1_WornSubtract].bytes, 5) == 0,
-			"BuildRelative reproduces the game's own call");
+		Check(patch::BuildRelative(code, 0xE8, 0x173245E, 0xF38600) && std::memcmp(code, kSeats[kSeat_S1].bytes, 5) == 0, "BuildRelative reproduces the game's own call");
 		Check(!patch::BuildRelative(code, 0xE9, 0x140000000, 0x140000000 + 0x80000005ull), "BuildRelative refuses a target 2 GB away");
 		Check(patch::BuildRelative(code, 0xE9, 0x140000000, 0x140000000 + 0x80000004ull), "BuildRelative accepts the last reachable byte");
+		Check(patch::AtomicWindow(0x1000, 5) == 0x1000 && patch::AtomicWindow(0x1006, 5) == 0x1003 && patch::AtomicWindow(0x103B, 5) == 0x1038 &&
+				  patch::AtomicWindow(0x103D, 5) == ~std::uintptr_t{ 0 } && patch::AtomicWindow(0x1040, 9) == ~std::uintptr_t{ 0 },
+			"AtomicWindow: aligned, sliding, and refused across a cache line");
+	}
+}
+
+// ---------------------------------------------------------------- the rule for the dead
+
+static Worn W(std::uint32_t bits)
+{
+	return Worn{ (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0 };
+}
+
+static void TestRule()
+{
+	bool a = true, b = true, c = true, d = true, e = true;
+	int  untouched = 0;
+	for (std::uint32_t m = 1; m < 32; ++m) {
+		for (std::uint32_t wb = 0; wb < 32; ++wb) {
+			const Worn          w = W(wb);
+			const std::uint32_t r = RuleForTheDead(m, w);
+			a &= RuleForTheDead(r, w) == r;
+			b &= !((m & 1) && w.suit) || (r & 1);
+			b &= !((m & 2) && w.helmet) || (r & 2);
+			b &= !((m & 4) && w.pack) || (r & 4);
+			d &= ((r & 8) != 0) == !(r & 1) && ((r & 0x10) != 0) == !(r & 2);
+			e &= !((r & 8) && !w.body) || !w.suit;
+
+			// A mask the engine computed at death (bit 8 = no suit bit, 0x10 = no helmet bit, helmet and pack only with
+			// the suit), and nothing taken since: each shown piece is worn, and clothes are worn where the suit is not shown.
+			const bool engineMask = ((m & 8) != 0) == !(m & 1) && ((m & 0x10) != 0) == !(m & 2) && ((m & 1) || !(m & 6));
+			const bool nothingTaken = (!(m & 1) || w.suit) && (!(m & 2) || w.helmet) && (!(m & 4) || w.pack) && ((m & 1) || w.body);
+			// Left out: no suit worn but a helmet or pack worn. The rule draws those whatever the bit says (a fresh
+			// mask sets them only with the suit bit), so such a body may gain them; it cannot have died that way with
+			// them hidden once the strip has run.
+			const bool noSuitButHelmetOrPack = !w.suit && (w.helmet || w.pack);
+			if (engineMask && nothingTaken && !noSuitButHelmetOrPack) {
+				++untouched;
+				c &= r == m;
+			}
+		}
+	}
+	Check(a, "rule (a): applying it twice equals applying it once (31 masks x 32 worn states)");
+	Check(b, "rule (b): a worn piece whose bit was set keeps it");
+	char text[128];
+	std::snprintf(text, sizeof(text), "rule (c): an untouched body keeps its mask (%d engine masks x worn states)", untouched);
+	Check(c && untouched > 0, text);
+	Check(d, "rule (d): bit 8 is the inverse of bit 1, bit 0x10 the inverse of bit 2");
+	Check(e, "rule (e): skin (bit 8 without body apparel) only when no suit is worn");
+
+	// (f) named cases. Worn bits: 1 suit, 2 helmet, 4 pack, 8 clothes, 0x10 hat.
+	Check(RuleForTheDead(0x07, W(0x0E)) == 0x0E, "rule (f): 07 -> 0E: suit taken, helmet and pack left");
+	Check(RuleForTheDead(0x0E, W(0x0C)) == 0x1C, "rule (f): 0E -> 1C: then the helmet taken");
+	Check(RuleForTheDead(0x1C, W(0x08)) == 0x18, "rule (f): 1C -> 18: then the pack, clothes remain");
+	Check(RuleForTheDead(0x18, W(0x07)) == 0x07, "rule (f): 18 -> 07: suit hidden at death, clothes taken, the suit shows");
+	Check(RuleForTheDead(0x18, W(0x13)) == 0x11, "rule (f): 18 -> 11: same, with a hat on: suit shown, the helmet stays hidden under the hat");
+	Check(RuleForTheDead(0x18, W(0x0F)) == 0x18, "rule (f): 18 -> 18: hat taken only, the helmet stays hidden (bare head)");
+	Check(RuleForTheDead(0x07, W(0x0F)) == 0x07 && RuleForTheDead(0x18, W(0x0F)) == 0x18, "rule (f): untouched bodies keep 07 and 18");
+	Check(RuleForTheDead(0x07, W(0x00)) == 0x18 && RuleForTheDead(0x07, W(0x08)) == 0x18, "rule (f): stripped: 07 -> 18 (skin or clothes)");
+	Check(RuleForTheDead(0x07, W(0x07)) == 0x07, "rule (f): clothes taken, suit on: 07 stays");
+	Check(RuleForTheDead(0x07, W(0x09)) == 0x11, "rule (f): helmet and pack taken, suit on: 07 -> 11");
+	Check(RuleForTheDead(0x107, W(0x0E)) == 0x10E, "rule: bits above the five worn bits are kept");
+
+	// Fresh computation (cache 0 after a cell return, or a save without the process): no suit bit, helmet and pack bits
+	// only with the suit. A worn helmet and pack are drawn without the suit.
+	Check(RuleForTheDead(0x18, W(0x0E)) == 0x0E, "rule (fresh): 18 with helmet, pack, clothes and no suit -> 0E: helmet and pack drawn");
+	Check(RuleForTheDead(0x18, W(0x1E)) == 0x1C, "rule (fresh): same with a hat: pack drawn, helmet stays under the hat");
+	Check(RuleForTheDead(0x18, W(0x04)) == 0x1C, "rule (fresh): only a pack worn, no clothes: skin and pack");
+	bool same = true;
+	for (std::uint32_t m = 1; m < 32; ++m) {
+		for (std::uint32_t wb = 0; wb < 32; ++wb) {
+			const Worn w = W(wb);
+			if (w.suit) {  // the old rule, before the fresh-mask fix
+				const bool f = !(m & 1) && !w.body;
+				const bool su = (m & 1) || f, he = w.helmet && ((m & 2) || (f && !w.head)), pa = w.pack && ((m & 4) || f);
+				const std::uint32_t old = (su ? 1u : 0u) | (he ? 2u : 0u) | (pa ? 4u : 0u) | (su ? 0u : 8u) | (he ? 0u : 0x10u);
+				same &= RuleForTheDead(m, w) == old;
+			}
+		}
+	}
+	Check(same, "rule: with a suit worn, the fresh-mask fix changes nothing");
+
+	// Fix round 2: a dead body whose cache is 0 starts from 7 and draws exactly what it wears (every worn suit, helmet
+	// and pack was shown at death, or the strip deleted it).
+	bool exact = true, dyingRaw = true, cached = true;
+	for (std::uint32_t m = 1; m < 32; ++m) {
+		for (std::uint32_t wb = 0; wb < 32; ++wb) {
+			const Worn w = W(wb);
+			for (const std::uint32_t life : { 2u, 5u }) {
+				const std::uint32_t r = RuleForTheDead(MaskBase(m, 0, life), w);
+				exact &= (r & 7) == (wb & 7) && RuleForTheDead(r, w) == r;
+			}
+			dyingRaw &= MaskBase(m, 0, 1) == m;
+			cached &= MaskBase(m, m, 2) == m && MaskBase(m, 0x18, 5) == m;
+		}
+	}
+	Check(exact, "rule (cache 0): a dead body with no cache draws exactly the suit, helmet and pack it wears, and the result is stable");
+	Check(dyingRaw && cached, "rule (cache 0): a dying body (life 1) or a body with a cache keeps the engine's value as the start");
+	bool same1 = true;
+	for (std::uint32_t m = 1; m < 32; ++m) {
+		for (const std::uint32_t bit : { 1u, 2u, 4u }) {
+			same1 &= PieceHidden(bit, m) == (HiddenWorn(m, W(bit)) == bit);
+		}
+	}
+	Check(same1, "strip: for a plain suit, helmet or pack, PieceHidden agrees with HiddenWorn over all masks");
+	Check(!PieceHidden(0x01 | 0x08, 0x18) && !PieceHidden(0x02 | 0x10, 0x15 & ~0x02u) && PieceHidden(0x02 | 0x10, 0x05) && PieceHidden(0x07, 0x18),
+		"strip: a piece that also carries an apparel keyword is kept when that bit was shown, removed when every bit was clear");
+
+	// The hidden-gear strip and the rule after it: the body looks exactly as it died.
+	bool look = true, onlyHidden = true;
+	int  cases = 0;
+	for (std::uint32_t m = 1; m < 32; ++m) {
+		const bool engineMask = ((m & 8) != 0) == !(m & 1) && ((m & 0x10) != 0) == !(m & 2) && ((m & 1) || !(m & 6));
+		for (std::uint32_t wb = 0; wb < 32; ++wb) {
+			const Worn          w = W(wb);
+			const std::uint32_t gone = HiddenWorn(m, w);
+			onlyHidden &= (gone & m) == 0 && (!(gone & 1) || w.suit) && (!(gone & 2) || w.helmet) && (!(gone & 4) || w.pack);
+			const Worn after = AfterStrip(w, gone);
+			onlyHidden &= HiddenWorn(m, after) == 0;  // a second strip finds nothing
+			// Died this way: every shown piece worn, clothes worn where the suit is not shown, any piece hidden.
+			const bool died = engineMask && (!(m & 1) || w.suit) && (!(m & 2) || w.helmet) && (!(m & 4) || w.pack) && ((m & 1) || w.body);
+			if (died) {
+				++cases;
+				look &= RuleForTheDead(m, after) == m;
+			}
+		}
+	}
+	Check(onlyHidden, "strip: removes only worn pieces whose bit is clear, never one that was shown; a second strip removes nothing");
+	std::snprintf(text, sizeof(text), "strip: after it, every body keeps the mask it died with (%d death states)", cases);
+	Check(look && cases > 0, text);
+	Check(HiddenWorn(0x18, W(0x0F)) == 0x07 && RuleForTheDead(0x18, AfterStrip(W(0x0F), 0x07)) == 0x18,
+		"strip: breathable interior, suit over clothes: suit, helmet and pack go, clothes stay shown (18)");
+	Check(HiddenWorn(0x18, W(0x07)) == 0x07 && RuleForTheDead(0x18, AfterStrip(W(0x07), 0x07)) == 0x18,
+		"strip: breathable interior, suit over nothing: suit, helmet and pack go, skin as at death (18)");
+	Check(HiddenWorn(0x15, W(0x1F)) == 0x02 && RuleForTheDead(0x15, AfterStrip(W(0x1F), 0x02)) == 0x15,
+		"strip: helmet under a hat, suit shown: the helmet goes, the body keeps 15");
+	Check(HiddenWorn(0x07, W(0x0F)) == 0 && HiddenWorn(0x0E, W(0x0E)) == 0 && HiddenWorn(0x18, W(0x08)) == 0,
+		"strip: nothing goes from a body that shows what it wears (07, suit taken 0E, clothes 18)");
+	Check(RuleForTheDead(0x18, AfterStrip(W(0x0F), 0x07)) == 0x18 && RuleForTheDead(0x18, W(0x08)) == 0x18,
+		"strip: the fallback (suit worn, hidden, no clothes) cannot arise after a strip");
+}
+
+// ---------------------------------------------------------------- Eligible over fake memory
+
+namespace fake
+{
+	std::uint8_t humanKeyword[0x40];
+	bool         isHuman = true;
+
+	bool HasKeyword(void*, void* keyword, void** context)
+	{
+		*context = nullptr;
+		return keyword == humanKeyword && isHuman;
 	}
 
-	// --- ring and rate limits ---
+	void* keywordVtable[4] = { nullptr, reinterpret_cast<void*>(&HasKeyword), nullptr, nullptr };
+
+	struct Actor
 	{
-		static Ring<1024> ring;
-		ring.Reset();
-		constexpr std::uint32_t kThreads = 6, kEach = 200000;
-		std::atomic<std::uint32_t> running{ kThreads };
-		std::vector<std::thread>   threads;
-		std::atomic<std::uint64_t> pushed{ 0 };
-		for (std::uint32_t t = 0; t < kThreads; ++t) {
-			threads.emplace_back([&, t] {
-				for (std::uint32_t n = 1; n <= kEach; ++n) {
-					Event e;
-					e.thread = t;
-					e.x[0] = n;
-					e.x[7] = n ^ t;
-					pushed += ring.Push(e);
+		alignas(16) std::uint8_t bytes[0x300]{};
+		Actor(std::uint8_t type, std::uint32_t life)
+		{
+			game::Put<std::uint8_t>(bytes, game::kForm_Type, type);
+			game::Put<std::uint32_t>(bytes, game::kForm_Id, 0xFF001234);
+			game::Put<std::uint32_t>(bytes, game::kActor_State, (life << 17) | 0x1);
+			game::Put<void*>(bytes, game::kActor_Keywords, keywordVtable);
+		}
+	};
+}
+
+static void TestEligible()
+{
+	fake::Actor player(0x4B, 2), other(0x4B, 2);
+	void*       playerPointer = player.bytes;
+	void*       secondPointer = nullptr;
+	g_refs = {};
+	g_refs.player = &playerPointer;
+	g_refs.player2 = &secondPointer;
+	g_refs.humanKeyword = fake::humanKeyword;
+
+	bool ok = true;
+	for (std::uint32_t life = 0; life < 16; ++life) {
+		fake::Actor a(0x4B, life);
+		ok &= Eligible(a.bytes) == (life == 1 || life == 2 || life == 5);
+	}
+	Check(ok, "Eligible: life states 1, 2 and 5 only (3 unconscious, 7 bleedout and the living are not)");
+	fake::Actor npc(0x32, 2);
+	Check(!Eligible(npc.bytes) && !Eligible(nullptr), "Eligible: not a reference of type 0x4B, or null");
+	Check(!Eligible(player.bytes) && Eligible(other.bytes), "Eligible: never the player");
+	secondPointer = other.bytes;
+	Check(!Eligible(other.bytes), "Eligible: never the second player pointer");
+	secondPointer = nullptr;
+	fake::isHuman = false;
+	Check(!Eligible(other.bytes), "Eligible: not human (robots, creatures)");
+	fake::isHuman = true;
+	g_refs.humanKeyword = nullptr;
+	Check(!Eligible(other.bytes), "Eligible: no ActorTypeHuman keyword resolved, nobody");
+	g_refs = {};
+}
+
+// ---------------------------------------------------------------- S9 entry search
+
+namespace fake
+{
+	struct Inventory
+	{
+		struct Item
+		{
+			void*         object;
+			void*         instance;
+			std::uint32_t stacks[4];  // counts
+			std::uint32_t stackCount;
+			bool          worn;
+		};
+
+		alignas(16) std::uint8_t list[0x40]{};
+		std::vector<std::uint8_t> entries;
+		std::vector<std::unique_ptr<std::uint8_t[]>> stackMemory;
+
+		explicit Inventory(const std::vector<Item>& items) : entries(items.size() * game::kEntry_Size + 8)
+		{
+			for (std::size_t i = 0; i < items.size(); ++i) {
+				std::uint8_t* e = Entry(i);
+				auto          stacks = std::make_unique<std::uint8_t[]>(items[i].stackCount * game::kStack_Size + 1);
+				for (std::uint32_t s = 0; s < items[i].stackCount; ++s) {
+					game::Put<std::uint32_t>(stacks.get() + s * game::kStack_Size, game::kStack_Count, items[i].stacks[s]);
 				}
-				--running;
-			});
-		}
-		std::uint32_t last[kThreads]{};
-		std::uint64_t popped = 0;
-		bool          good = true;
-		Event         e;
-		for (;;) {
-			const bool done = running == 0;
-			while (ring.Pop(e)) {
-				good &= e.thread < kThreads && e.x[7] == (e.x[0] ^ e.thread) && e.x[0] > last[e.thread];
-				last[e.thread] = e.x[0];
-				++popped;
+				game::Put<void*>(e, game::kEntry_Object, items[i].object);
+				game::Put<void*>(e, game::kEntry_Instance, items[i].instance);
+				game::Put<std::uint32_t>(e, game::kEntry_StackCount, items[i].stackCount);
+				game::Put<void*>(e, game::kEntry_Stacks, stacks.get());
+				game::Put<std::uint32_t>(e, game::kEntry_Flags, items[i].worn ? 1u : 0u);
+				stackMemory.push_back(std::move(stacks));
 			}
-			if (done) {
-				break;
+			game::Put<std::uint32_t>(list, game::kList_Count, static_cast<std::uint32_t>(items.size()));
+			game::Put<void*>(list, game::kList_Items, entries.data());
+		}
+		std::uint8_t* Entry(std::size_t i) { return entries.data() + i * game::kEntry_Size; }
+	};
+
+	struct Request
+	{
+		alignas(16) std::uint8_t bytes[0x40]{};
+		Request(void* object, void* instance, std::uint32_t handle, std::uint32_t count)
+		{
+			game::Put<void*>(bytes, game::kRemove_Object, object);
+			game::Put<void*>(bytes, game::kRemove_Instance, instance);
+			game::Put<std::uint32_t>(bytes, game::kRemove_Handle, handle);
+			game::Put<std::uint32_t>(bytes, game::kRemove_Count, count);
+		}
+	};
+}
+
+static void TestLootSearch()
+{
+	std::uint8_t suit[8], gun[8], instanceA[16], instanceB[16];
+	using Inv = fake::Inventory;
+	using Req = fake::Request;
+
+	// A worn suit, an old 10% spare of the same suit, and a gun.
+	Inv inv({ { suit, nullptr, { 1 }, 1, true }, { suit, nullptr, { 1 }, 1, false }, { gun, nullptr, { 1 }, 1, false } });
+	void* const worn = inv.Entry(0);
+	void* const spare = inv.Entry(1);
+
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, 7, 1).bytes, worn) == worn, "S9 search: handle inside the list on the worn entry, count = total: unequip it");
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, 7, 1).bytes, spare) == nullptr, "S9 search: handle on the spare: the body stays dressed");
+	Check(FindLeavingWorn(inv.list, Req(gun, nullptr, 7, 1).bytes, inv.Entry(2)) == nullptr, "S9 search: handle on an unworn item: nothing");
+
+	std::uint8_t outside[game::kEntry_Size * 2]{};
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, 7, 1).bytes, outside) == nullptr, "S9 search: handle outside the list: falls back, the spare covers a take of 1");
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, 7, 2).bytes, outside) == worn, "S9 search: handle outside the list: a take of 2 unequips");
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, 7, 1).bytes, static_cast<std::uint8_t*>(worn) + 8) == nullptr,
+		"S9 search: a pointer into the middle of an entry is not accepted");
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, 7, 2).bytes, inv.Entry(2)) == worn, "S9 search: handle on an entry of another object: falls back");
+
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, game::kNoHandle, 1).bytes, nullptr) == nullptr, "S9 search: no handle, spare shares the form, take 1: the body may stay dressed");
+	Check(FindLeavingWorn(inv.list, Req(suit, nullptr, game::kNoHandle, 2).bytes, nullptr) == worn, "S9 search: no handle, take more than the spares: unequip");
+
+	Inv single({ { suit, instanceA, { 1 }, 1, true } });
+	Check(FindLeavingWorn(single.list, Req(suit, nullptr, game::kNoHandle, 1).bytes, nullptr) == single.Entry(0), "S9 search: no handle, only the worn piece: unequip");
+	Check(FindLeavingWorn(single.list, Req(suit, instanceA, game::kNoHandle, 1).bytes, nullptr) == single.Entry(0), "S9 search: same instance: unequip");
+	Check(FindLeavingWorn(single.list, Req(suit, instanceB, game::kNoHandle, 1).bytes, nullptr) == nullptr, "S9 search: instance mismatch: nothing");
+	Check(FindLeavingWorn(single.list, Req(suit, nullptr, game::kNoHandle, 0).bytes, nullptr) == nullptr, "S9 search: count 0: nothing");
+
+	Inv stack({ { gun, nullptr, { 2, 1 }, 2, true } });
+	Check(FindLeavingWorn(stack.list, Req(gun, nullptr, 9, 2).bytes, stack.Entry(0)) == nullptr, "S9 search: count below the stack total: stays worn");
+	Check(FindLeavingWorn(stack.list, Req(gun, nullptr, 9, 3).bytes, stack.Entry(0)) == stack.Entry(0), "S9 search: count at the stack total: unequip");
+	Check(FindLeavingWorn(nullptr, Req(gun, nullptr, 9, 3).bytes, nullptr) == nullptr && FindLeavingWorn(stack.list, nullptr, nullptr) == nullptr,
+		"S9 search: no list or no request: nothing");
+
+	// Fix round 3, finding 3: the strip's handle entry. After the unequip, with a never-worn equal spare earlier in the
+	// list, the handle may only be made once the piece is no longer worn.
+	{
+		std::uint32_t index = 99;
+		Inv took({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });  // spare, then the unequipped piece
+		Check(FindStripEntry(took.list, suit, nullptr, 1, index) == StripEntry::Found && index == 0,
+			"strip entry: unequip took, equal spare earlier: an unworn equal entry (the removal takes an item the engine calls the same)");
+		Inv stuck({ { suit, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });  // spare, then the piece still worn
+		Check(FindStripEntry(stuck.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
+			"strip entry: unequip did not take and an equal spare is earlier: refused (the removal would delete the spare)");
+		Inv stuck2({ { suit, nullptr, { 1 }, 1, true }, { suit, instanceA, { 1 }, 1, false } });
+		Check(FindStripEntry(stuck2.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
+			"strip entry: still worn and any other entry of the object: refused");
+		Inv alone({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, true } });
+		Check(FindStripEntry(alone.list, suit, nullptr, 1, index) == StripEntry::Found && index == 1,
+			"strip entry: still worn but the only entry of its object: the removal's own step takes it off (0xB67191)");
+		Inv countOff({ { suit, nullptr, { 0 }, 1, false } });
+		Check(FindStripEntry(countOff.list, suit, nullptr, 1, index) == StripEntry::NoEntry, "strip entry: no entry of the pair holding the piece's count: nothing");
+		Check(FindStripEntry(alone.list, suit, nullptr, 0, index) == StripEntry::NoEntry, "strip entry: count 0: nothing");
+
+		// Fix round 4, finding 1: a worn entry holding two copies. One copy (the worn one) is removed, never the stack.
+		Inv twoTook({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, false } });  // unequip took: the entry is unworn
+		Check(FindStripEntry(twoTook.list, suit, nullptr, 1, index) == StripEntry::Found && index == 1,
+			"strip entry: worn entry of 2, unequip took: that entry, one copy taken from it");
+		Inv twoStuck({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, true } });  // unequip did not take
+		Check(FindStripEntry(twoStuck.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
+			"strip entry: worn entry of 2, unequip did not take, only entry of its object: refused (the removal's own unequip would take the stack off)");
+		Inv twoStacks({ { suit, nullptr, { 1, 1 }, 2, true } });
+		Check(FindStripEntry(twoStacks.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
+			"strip entry: worn entry of two stacks of 1, still worn: refused");
+		Inv merged({ { suit, nullptr, { 2 }, 1, false } });  // the unequipped piece merged with an equal never-worn spare
+		Check(FindStripEntry(merged.list, suit, nullptr, 1, index) == StripEntry::Found && index == 0,
+			"strip entry: the unequipped piece merged with an equal spare (same object and instance): one copy of the merged entry, not refused");
+		Inv mergedPlus({ { suit, instanceA, { 1 }, 1, false }, { suit, nullptr, { 2 }, 1, false } });
+		Check(FindStripEntry(mergedPlus.list, suit, nullptr, 1, index) == StripEntry::Found && index == 1,
+			"strip entry: merged entry with another instance of the object carried, nothing worn: the pair's entry");
+		Inv preferUnworn({ { suit, nullptr, { 1 }, 1, true }, { suit, nullptr, { 2 }, 1, false } });
+		Check(FindStripEntry(preferUnworn.list, suit, nullptr, 1, index) == StripEntry::StillWorn,
+			"strip entry: a worn entry of the pair and another entry of the object: refused even when an unworn one holds enough");
+		Check(FindStripEntry(nullptr, suit, nullptr, 1, index) == StripEntry::NoEntry, "strip entry: no list: nothing");
+
+		bool pairWorn = true;
+		Check(CarriedOf(took.list, suit, nullptr, pairWorn) == 2 && !pairWorn && CarriedOf(stuck.list, suit, nullptr, pairWorn) == 2 && pairWorn &&
+		          CarriedOf(stuck2.list, suit, instanceA, pairWorn) == 2 && !pairWorn,
+			"strip success: the object's total over every instance, and whether the pair itself is still worn");
+		Inv spareGone({ { suit, nullptr, { 1 }, 1, true } });  // what a removal that took the spare in place of the worn piece leaves
+		Check(CarriedOf(spareGone.list, suit, nullptr, pairWorn) + 1 == 2 && pairWorn,
+			"strip success: a total that fell by one with the piece still worn is not a success (the spare went, not the piece)");
+		// After a removal of 1 from twoTook: one copy left, unworn -> success (total 2 -> 1, exactly one).
+		Inv twoAfter({ { gun, nullptr, { 1 }, 1, false }, { suit, nullptr, { 1 }, 1, false } });
+		Check(CarriedOf(twoAfter.list, suit, nullptr, pairWorn) + 1 == CarriedOf(twoTook.list, suit, nullptr, pairWorn) && !pairWorn,
+			"strip success: worn entry of 2, one copy removed, the never-worn copy stays");
+		Inv twoAllGone({ { gun, nullptr, { 1 }, 1, false } });
+		Check(CarriedOf(twoAllGone.list, suit, nullptr, pairWorn) + 1 != CarriedOf(twoTook.list, suit, nullptr, pairWorn),
+			"strip success: a removal that took both copies is not counted a success (the total must fall by exactly one)");
+	}
+}
+
+// ---------------------------------------------------------------- repair list, queues
+
+static void TestRetryList()
+{
+	static RetryList list;
+	list.Add({ 1, 7 });
+	list.Add({ 1, 0x18 });
+	list.Add({ 2, 7 });
+	Check(list.Size() == 2, "repair list: one entry per actor");
+
+	std::uint32_t triesOfOne = 0, before1 = 0;
+	std::uint32_t expired = 0;
+	for (std::uint32_t frame = 1; frame <= 10; ++frame) {
+		expired += list.Tick([&](RetryList::Entry& e) {
+			if (e.request.id == 1) {
+				triesOfOne = e.tries;
+				before1 = e.request.before;
+				return frame == 5;  // ready on the fifth frame
 			}
+			return false;
+		});
+	}
+	Check(triesOfOne == 5 && before1 == 7 && list.Size() == 1 && expired == 0, "repair list: retried each frame until ready (tries=5), the first request kept");
+	for (std::uint32_t frame = 11; frame <= RetryList::kMaxTries + 5; ++frame) {
+		expired += list.Tick([](RetryList::Entry&) { return false; });
+	}
+	Check(expired == 1 && list.Size() == 0, "repair list: an entry that never becomes ready expires after 600 tries");
+
+	for (std::uint32_t id = 0; id < RetryList::kCapacity + 3; ++id) {
+		list.Add({ 1000 + id, 7 });
+	}
+	std::uint32_t first = 0;
+	list.Tick([&](RetryList::Entry& e) {
+		first = first ? first : e.request.id;
+		return true;
+	});
+	Check(list.TakeDropped() == 3 && first == 1003 && list.Size() == 0, "repair list: 2048 entries, when full the oldest goes");
+}
+
+static void TestIdTable()
+{
+	static IdTable<4> table;
+	std::uint32_t     v = 0;
+	table.Add(1, 0x18, 1000, 0);
+	table.Add(1, 0x07, 1001, 0);  // a later note for the same body: the first is kept
+	Check(table.Find(1, &v) && v == 0x18, "id table: the first value for an id is kept");
+	Check(table.Take(1, v) && v == 0x18 && !table.Find(1), "id table: take returns it and removes it");
+	table.Add(2, 1, 1000, 0);
+	table.Add(3, 1, 1001, 0);
+	table.Add(4, 1, 1002, 0);
+	table.Add(5, 1, 1003, 0);
+	Check(table.TakeEvicted() == 0, "id table: no eviction while there is room");
+	table.Add(6, 1, 1004, 0);  // full: the oldest (2) makes room, counted
+	Check(table.Find(6) && table.Find(3) && table.Find(4) && table.Find(5) && !table.Find(2) && table.TakeEvicted() == 1 && table.TakeEvicted() == 0,
+		"id table: full, the oldest entry makes room and the eviction is counted");
+	table.Tick(1004 + IdTable<4>::kMaxAgeMs + 1, IdTable<4>::kMaxAgeFrames);
+	Check(table.Find(3) && table.Find(4) && table.Find(6), "id table: older than 2 seconds but not 120 frames: kept (a slow stretch does not drop a note)");
+	table.Tick(1001 + IdTable<4>::kMaxAgeMs, IdTable<4>::kMaxAgeFrames + 1);
+	Check(table.Find(3) && table.Find(4) && table.Find(6), "id table: older than 120 frames but not 2 seconds: kept");
+	table.Tick(1001 + IdTable<4>::kMaxAgeMs + 1, IdTable<4>::kMaxAgeFrames + 1);
+	Check(!table.Find(3) && table.Find(4) && table.Find(6), "id table: an entry goes once older than 2 seconds of real time and 120 frames");
+	table.Tick(1004 + IdTable<4>::kMaxAgeMs + 1, IdTable<4>::kMaxAgeFrames + 1);
+	Check(!table.Find(4) && !table.Find(5) && !table.Find(6),
+		"id table: all gone once older than both (not proof against a save load: a note can outlive a load by up to 120 frames)");
+}
+
+static void TestQueue()
+{
+	struct Item
+	{
+		std::uint32_t thread, n, check;
+	};
+	static MpscQueue<Item, 1024> queue;
+	constexpr std::uint32_t      kThreads = 6, kEach = 200000;
+	std::atomic<std::uint32_t>   running{ kThreads };
+	std::atomic<std::uint64_t>   pushed{ 0 };
+	std::vector<std::thread>     threads;
+	for (std::uint32_t t = 0; t < kThreads; ++t) {
+		threads.emplace_back([&, t] {
+			for (std::uint32_t n = 1; n <= kEach; ++n) {
+				pushed += queue.Push(Item{ t, n, n ^ (t * 0x9E3779B9u) });
+			}
+			--running;
+		});
+	}
+	std::uint32_t last[kThreads]{};
+	std::uint64_t popped = 0;
+	bool          good = true;
+	Item          item{};
+	for (;;) {
+		const bool done = running == 0;
+		while (queue.Pop(item)) {
+			good &= item.thread < kThreads && item.check == (item.n ^ (item.thread * 0x9E3779B9u)) && item.n > last[item.thread];
+			last[item.thread] = item.n;
+			++popped;
 		}
-		for (auto& t : threads) {
-			t.join();
+		if (done) {
+			break;
 		}
-		Check(good && popped == pushed && popped + ring.Dropped() == std::uint64_t{ kThreads } * kEach, "ring: 6 writers, order kept, nothing torn, drops counted");
+	}
+	for (auto& t : threads) {
+		t.join();
+	}
+	Check(good && popped == pushed && popped + queue.TakeDropped() == std::uint64_t{ kThreads } * kEach, "queue: 6 writers, order kept, nothing torn, drops counted");
+}
+
+// ---------------------------------------------------------------- INI, names, suits
+
+static void TestSettings()
+{
+	{
+		Settings                 s = DefaultSettings();
+		std::vector<std::string> problems;
+		ParseIni("", s, problems);
+		Check(s.enabled && s.takeAllTakesWornGear && s.giveClothes && !s.logChecks && problems.empty(), "INI: empty file = defaults");
+		Check(s.pools[kPool_CrimsonFleet] == std::vector<std::uint32_t>{ 0x0016D50B, 0x0022766D } && s.pools[kPool_Mercenary] == std::vector<std::uint32_t>{ 0x00228826 } &&
+				  s.pools[kPool_Work].size() == 4 && s.pools[kPool_Varuun] == s.pools[kPool_Work] && s.pools[kPool_Default] == std::vector<std::uint32_t>{ 0x0001D1D7 },
+			"INI: default pools as in Docs/PLAN-V1.md 3.7");
+		Check(s.rivalDlls == std::vector<std::string>{ "StrippingArmor.dll", "LootWornArmor.dll" } && s.rivalPlugins == std::vector<std::string>{ "StrippingArmor.esm" },
+			"INI: default rival names");
 	}
 	{
-		RepeatFilter<64> filter;
-		const auto       key = MixKey(MixKey(0, 1), 0xFF001234);
-		Check(filter.Allow(key, 5000, 1000) && !filter.Allow(key, 5999, 1000) && filter.Allow(key, 6000, 1000), "repeat filter window");
-		PerSecondCap cap;
-		int          allowed = 0;
-		for (int i = 0; i < 100; ++i) {
-			allowed += cap.Allow(1500, 60);
-		}
-		Check(allowed == 60 && cap.Allow(2000, 60), "per-second cap");
+		Settings                 s = DefaultSettings();
+		std::vector<std::string> problems;
+		ParseIni("\xEF\xBB\xBF[General]\r\nbEnabled = 0 ; off\r\nbTakeAllTakesWornGear=0\nbgiveclothes=1\nbLogChecks=1\n"
+				 "sClothes_Work = 0x1234, abcd\nsClothes_Default=zz\nsRivalDlls=a.dll , ,b.dll\nsRivalPlugins=\nbBogus=1\nnoequals\nbGiveClothes=2\n",
+			s, problems);
+		Check(!s.enabled && !s.takeAllTakesWornGear && s.giveClothes && s.logChecks, "INI: flags, case of keys ignored, comments and BOM");
+		Check(s.pools[kPool_Work] == std::vector<std::uint32_t>{ 0x1234, 0xABCD } && s.pools[kPool_Default] == std::vector<std::uint32_t>{ 0x0001D1D7 },
+			"INI: a pool is replaced; a bad pool keeps the default");
+		Check(s.rivalDlls == std::vector<std::string>{ "a.dll", "b.dll" } && s.rivalPlugins.empty(), "INI: name lists, blanks dropped, empty list");
+		Check(problems.size() == 4, "INI: bad pool, unknown key, line without '=', bad flag are reported");
 	}
+	{
+		std::vector<std::uint32_t> ids;
+		Check(ParseFormIds("0x0016D50B,22766D", ids) && ids.size() == 2 && ids[1] == 0x22766D && !ParseFormIds("0x0", ids) && !ParseFormIds("123456789", ids) &&
+				  ParseFormIds("", ids) && ids.empty(),
+			"INI: form id lists");
+		Check(SameName("StrippingArmor.ESM", "strippingarmor.esm") && !SameName("a.esm", "a.esp"), "names compare without case");
+		Check(PluginsTxtHasActive("# comment\r\n*Starfield.esm\r\nStrippingArmor.esm\r\n*marthLootFix-SellPrice.esm\r\n", "marthlootfix-sellprice.esm") &&
+				  !PluginsTxtHasActive("*Starfield.esm\nStrippingArmor.esm\n", "StrippingArmor.esm"),
+			"Plugins.txt: only active lines count");
+	}
+	{
+		const std::size_t n = std::size(kSuitFamilies);
+		bool              sorted = n > 50;
+		for (std::size_t i = 1; i < n; ++i) {
+			sorted &= kSuitFamilies[i - 1].suit < kSuitFamilies[i].suit;
+		}
+		bool found = true;
+		for (std::size_t i = 0; i < n; ++i) {
+			found &= FindSuit(kSuitFamilies[i].suit) == &kSuitFamilies[i];
+		}
+		Check(sorted && found && !FindSuit(0) && !FindSuit(0xFFFFFFFF) && !FindSuit(kSuitFamilies[0].suit + 1), "suit table: sorted, every suit found, others not");
+		const SuitFamilyEntry* cf = FindSuit(0x00004E78);
+		Check(cf && cf->family == SuitFamily::Work, "suit table: Spacesuit_SpaceTrucker_Generic is a work suit");
+		bool families = std::count_if(kSuitFamilies, kSuitFamilies + n, [](const SuitFamilyEntry& e) { return e.family == SuitFamily::CrimsonFleet; }) > 0 &&
+		                std::count_if(kSuitFamilies, kSuitFamilies + n, [](const SuitFamilyEntry& e) { return e.family == SuitFamily::Mercenary; }) > 0 &&
+		                std::count_if(kSuitFamilies, kSuitFamilies + n, [](const SuitFamilyEntry& e) { return e.family == SuitFamily::Varuun; }) > 0;
+		Check(families && static_cast<std::uint32_t>(SuitFamily::Work) == kPool_Work && static_cast<std::uint32_t>(SuitFamily::Varuun) == kPool_Varuun &&
+				  static_cast<std::uint32_t>(SuitFamily::Mercenary) == kPool_Mercenary && static_cast<std::uint32_t>(SuitFamily::CrimsonFleet) == kPool_CrimsonFleet,
+			"suit table: every family present, family = pool index");
+	}
+}
 
+// The INI that ships must parse without a problem and give exactly the built-in defaults.
+static void TestShippedIni(const char* path)
+{
+	const auto               bytes = ReadFile(path);
+	Settings                 s = DefaultSettings();
+	s.pools[kPool_Work].clear();
+	s.rivalDlls.clear();
+	std::vector<std::string> problems;
+	ParseIni(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), s, problems);
+	const Settings d = DefaultSettings();
+	bool           same = !bytes.empty() && problems.empty() && s.enabled == d.enabled && s.takeAllTakesWornGear == d.takeAllTakesWornGear &&
+	                      s.giveClothes == d.giveClothes && s.logChecks == d.logChecks && s.rivalDlls == d.rivalDlls && s.rivalPlugins == d.rivalPlugins;
+	for (std::uint32_t p = 0; p < kPoolCount; ++p) {
+		same &= s.pools[p] == d.pools[p];
+	}
+	for (const char* key : { "bEnabled=", "bTakeAllTakesWornGear=", "bGiveClothes=", "bLogChecks=", "sRivalDlls=", "sRivalPlugins=" }) {
+		same &= std::search(bytes.begin(), bytes.end(), key, key + std::strlen(key)) != bytes.end();
+	}
+	Check(same, "shipped marthLootFix.ini: every key present, parses cleanly, equals the built-in defaults");
+}
+
+int main(int argc, char** argv)
+{
+	if (argc != 4) {
+		std::puts("usage: HostTest <Starfield.exe> <versionlib-1-16-244-0.bin> <marthLootFix.ini>");
+		return 2;
+	}
+	TestShippedIni(argv[3]);
+	TestSeats(argv[1], argv[2]);
+	TestRule();
+	TestEligible();
+	TestLootSearch();
+	TestRetryList();
+	TestIdTable();
+	TestQueue();
+	TestSettings();
 	std::printf("HostTest: %d failure(s)\n", g_failures);
 	return g_failures != 0;
 }

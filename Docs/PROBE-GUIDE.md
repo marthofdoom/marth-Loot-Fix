@@ -2,8 +2,8 @@
 
 The probe only watches and writes a log. It changes nothing in the game, so the 10% copies, frozen bodies and missing worn gear are all still vanilla.
 
-- DLL: `native/build/msvc/StarfieldWornLoot.dll` (build with `native/build.sh`). To test, put it in its own MO2 mod as `SFSE/Plugins/StarfieldWornLoot.dll`. Needs game 1.16.244 and Address Library.
-- Log: `Documents/My Games/Starfield/SFSE/Logs/StarfieldWornLoot.log`. On Linux that is inside the game's Proton prefix, under `pfx/drive_c/users/steamuser/`. The one from the session before is kept as `.previous.log`, so copy logs you want to keep.
+- DLL: `native/build/msvc/marthLootFixProbe.dll` (build with `LOOTFIX_PROBE=1 native/build.sh`; the release build leaves it out). To test, put it in its own MO2 mod as `SFSE/Plugins/marthLootFixProbe.dll`, without the release DLL. Needs game 1.16.244 and Address Library.
+- Log: `Documents/My Games/Starfield/SFSE/Logs/marthLootFixProbe.log`. On Linux that is inside the game's Proton prefix, under `pfx/drive_c/users/steamuser/`. The one from the session before is kept as `.previous.log`, so copy logs you want to keep.
 - Use a throwaway save. The console steps change that save.
 
 **First, at the main menu:** the log must say `PROBE READY: all 18 seats installed`. If it says `PROBE IS OFF`, stop; the `REFUSED` line names the reason and nothing was patched.

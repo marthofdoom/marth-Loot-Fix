@@ -1,13 +1,13 @@
 #pragma once
 #include <cstdint>
 
-#define SWL_PLUGIN_NAME "Starfield Worn Loot (probe)"
-#define SWL_PLUGIN_AUTHOR "marth"
-#define SWL_VERSION_TEXT "0.1.0-probe"
+#define LOOTFIX_PLUGIN_NAME "marth Loot Fix"
+#define LOOTFIX_PLUGIN_AUTHOR "marth"
+#define LOOTFIX_VERSION_TEXT "1.0.0"
 
 namespace swl
 {
-	inline constexpr std::uint32_t kPluginVersion = 0x00010000;  // 0.1.0
+	inline constexpr std::uint32_t kPluginVersion = 0x01000000;  // 1.0.0
 
 	// The one game version every address in Seats.cpp was read from.
 	// SFSE packs a version as major<<24 | minor<<16 | build<<4 | store, store 0 = Steam.

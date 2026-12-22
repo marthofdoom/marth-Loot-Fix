@@ -1,12 +1,13 @@
 // Loads the finished DLL the way SFSE does, but inside this test program instead of the game.
-// The game's file is copied to its preferred address as plain data, so every seat is verified and patched
-// for real, and two small, self-contained game functions are then called through their patches.
-// The game itself is never started.
+// The game's file is copied to its preferred address as plain data, so every seat and range is verified and
+// patched for real. The game data the plugin reads after data load (keywords, the human race, the clothes, the
+// optional sell-price plugin) is faked by small stand-ins for two lookup functions. The game itself never runs.
 #include <Windows.h>
 #include <ShlObj.h>
 
 #include "PluginAPI.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,11 @@ namespace
 	constexpr std::uint64_t kBase = 0x140000000;
 	constexpr std::uint32_t kMaskSlot = 0x4CB9BE8;
 	constexpr std::uint32_t kMaskFunction = 0x18E5650;
+	constexpr std::uint32_t kLookupForm = 0x5DE3B0;
+	constexpr std::uint32_t kLookupFile = 0x598430;
+	constexpr std::uint32_t kDataHandler = 0x5FD9B28;
+	constexpr std::uint32_t kKeywordSlots[] = { 0x5F00800, 0x5F00858, 0x5F008B0, 0x5F00908, 0x5F00960, 0x5EFCB78 };  // suit, helmet, pack, body, head, ShowWorn
+	constexpr std::uint32_t kSeatsPatched = 6;
 	int                     g_failures = 0;
 
 	void Check(bool ok, const char* what)
@@ -29,10 +35,10 @@ namespace
 	}
 
 	// --- stand-in for SFSE ---
-	std::uint8_t*                          g_pool = nullptr;
-	SFSEMessagingInterface::EventCallback  g_listener = nullptr;
-	SFSETaskInterface::ITaskDelegate*      g_frame = nullptr;
-	int                                    g_pools = 0;
+	std::uint8_t*                         g_pool = nullptr;
+	SFSEMessagingInterface::EventCallback g_listener = nullptr;
+	SFSETaskInterface::ITaskDelegate*     g_frame = nullptr;
+	int                                   g_pools = 0;
 
 	void* Pool(PluginHandle, std::size_t size) { ++g_pools; return size <= 0x1000 ? g_pool + 8 : nullptr; }  // odd alignment on purpose
 	bool  Listen(PluginHandle, const char*, SFSEMessagingInterface::EventCallback callback) { g_listener = callback; return true; }
@@ -54,6 +60,121 @@ namespace
 	}
 	PluginHandle Handle() { return 7; }
 
+	template <class T>
+	void Put(void* object, std::size_t offset, T value)
+	{
+		std::memcpy(static_cast<std::uint8_t*>(object) + offset, &value, sizeof(value));
+	}
+
+	// --- fake game data ---
+	bool g_raceShowsWorn = false;
+	bool g_sellPlugin = false;
+	bool g_sellLight = false;
+
+	alignas(16) std::uint8_t g_keywords[6][0x40];
+	alignas(16) std::uint8_t g_human[0x40];
+	alignas(16) std::uint8_t g_race[0x200];
+	alignas(16) std::uint8_t g_armor[0x300];
+	alignas(16) std::uint8_t g_perk[0x80];
+	alignas(16) std::uint8_t g_file[0x300];
+	alignas(16) std::uint8_t g_dataHandler[0x2000];
+	std::uint32_t            g_perkAsked = 0;
+
+	bool RaceHas(void*, void* keyword, void**) { return g_raceShowsWorn && keyword == g_keywords[5]; }
+	bool ArmorHas(void*, void* keyword, void** context)
+	{
+		*context = nullptr;
+		return keyword == g_keywords[3];
+	}
+	bool NotHuman(void*, void*, void** context)
+	{
+		*context = nullptr;
+		return false;
+	}
+	bool Playable(void*, void*) { return true; }
+
+	void* g_raceKeywords[4] = { nullptr, reinterpret_cast<void*>(&RaceHas) };
+	void* g_armorKeywords[4] = { nullptr, reinterpret_cast<void*>(&ArmorHas) };
+	void* g_notHumanKeywords[4] = { nullptr, reinterpret_cast<void*>(&NotHuman) };
+	void* g_armorVtable[0x200 / 8] = {};
+
+	void* FakeLookupForm(std::uint32_t id)
+	{
+		if (id == 0x0025E194) {
+			return g_human;
+		}
+		if (id == 0x0000347D) {
+			return g_race;
+		}
+		if (id == 0x0001D1D7) {
+			return g_armor;
+		}
+		if ((id & 0xFFF) == 0x800 && (id >> 24) >= 0xFD) {
+			g_perkAsked = id;
+			return g_perk;
+		}
+		if (id == 0x05000800) {
+			g_perkAsked = id;
+			return g_perk;
+		}
+		return nullptr;
+	}
+
+	void* FakeLookupFile(void* dataHandler, const char* name)
+	{
+		if (dataHandler != g_dataHandler || !g_sellPlugin || _stricmp(name, "marthLootFix-SellPrice.esm") != 0) {
+			return nullptr;
+		}
+		Put<std::uint32_t>(g_file, 0x1B8, g_sellLight ? 0x100u : 0u);
+		Put<std::uint8_t>(g_file, 0x218, g_sellLight ? 0xFE : 0x05);
+		Put<std::uint16_t>(g_file, 0x21A, 0x003);
+		return g_file;
+	}
+
+	void MakeFakeData(std::uint8_t* image, std::vector<std::uint8_t>& pristine)
+	{
+		for (auto& k : g_keywords) {
+			Put<std::uint8_t>(k, 0x2E, 0x04);
+		}
+		Put<std::uint8_t>(g_human, 0x2E, 0x04);
+		Put<std::uint8_t>(g_race, 0x2E, 0x11);
+		Put<void*>(g_race, 0xA0, g_raceKeywords);
+		g_armorVtable[0x130 / 8] = reinterpret_cast<void*>(&Playable);
+		Put<void*>(g_armor, 0, g_armorVtable);
+		Put<std::uint8_t>(g_armor, 0x2E, 0x22);
+		Put<std::uint32_t>(g_armor, 0x28, 0x0001D1D7u);
+		Put<void*>(g_armor, 0x230, g_armorKeywords);
+		Put<std::uint8_t>(g_perk, 0x2E, 0x6A);
+		for (std::size_t i = 0; i < std::size(kKeywordSlots); ++i) {
+			Put<void*>(image, kKeywordSlots[i], g_keywords[i]);
+			Put<void*>(pristine.data(), kKeywordSlots[i], g_keywords[i]);
+		}
+		Put<void*>(image, kDataHandler, g_dataHandler);
+		Put<void*>(pristine.data(), kDataHandler, g_dataHandler);
+	}
+
+	// mov rax, imm64; jmp rax over the first 12 bytes of a game function. Only between Load (which checks the
+	// first bytes of every called function) and data load (which checks only the six seats and the ranges).
+	std::uint8_t g_saved[2][12];
+	void Stub(std::uint8_t* image, bool on)
+	{
+		const std::uint32_t at[2] = { kLookupForm, kLookupFile };
+		const void*         to[2] = { reinterpret_cast<void*>(&FakeLookupForm), reinterpret_cast<void*>(&FakeLookupFile) };
+		for (int i = 0; i < 2; ++i) {
+			if (on) {
+				std::memcpy(g_saved[i], image + at[i], 12);
+				image[at[i]] = 0x48;
+				image[at[i] + 1] = 0xB8;
+				Put<const void*>(image, at[i] + 2, to[i]);
+				image[at[i] + 10] = 0xFF;
+				image[at[i] + 11] = 0xE0;
+			} else {
+				std::memcpy(image + at[i], g_saved[i], 12);
+			}
+		}
+		FlushInstructionCache(GetCurrentProcess(), image, 0x6000000);
+	}
+
 	std::vector<std::uint8_t> MapGame(const wchar_t* path)
 	{
 		std::ifstream             in(path, std::ios::binary);
@@ -69,13 +190,13 @@ namespace
 		std::memcpy(image, file.data(), nt->OptionalHeader.SizeOfHeaders);
 		const auto* section = IMAGE_FIRST_SECTION(nt);
 		for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-			std::memcpy(image + section[i].VirtualAddress, file.data() + section[i].PointerToRawData, min(section[i].SizeOfRawData, section[i].Misc.VirtualSize));
+			std::memcpy(image + section[i].VirtualAddress, file.data() + section[i].PointerToRawData, (std::min)(section[i].SizeOfRawData, section[i].Misc.VirtualSize));
 		}
 		g_pool = static_cast<std::uint8_t*>(VirtualAlloc(image + nt->OptionalHeader.SizeOfImage + 0x100000, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
 		return { image, image + nt->OptionalHeader.SizeOfImage };
 	}
 
-	// Makes GetModuleHandle(nullptr) and GetModuleFileName(nullptr) treat the copied image as the main program.
+	// Makes GetModuleHandle(nullptr) treat the copied image as the main program.
 	void PretendToBeGame()
 	{
 		auto* peb = reinterpret_cast<std::uint8_t*>(__readgsqword(0x60));
@@ -98,18 +219,23 @@ namespace
 		return count != 0;
 	}
 
-	std::string ReadLog()
+	std::wstring KnownFolder(REFKNOWNFOLDERID id)
 	{
-		PWSTR documents = nullptr;
-		if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &documents))) {
+		PWSTR path = nullptr;
+		if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_CREATE, nullptr, &path))) {
 			return {};
 		}
-		std::wstring path = documents;
-		CoTaskMemFree(documents);
-		path += L"\\My Games\\Starfield\\SFSE\\Logs\\StarfieldWornLoot.log";
-		const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-		std::string  text(1 << 20, 0);
-		DWORD        done = 0;
+		std::wstring out = path;
+		CoTaskMemFree(path);
+		return out;
+	}
+
+	std::string ReadLog()
+	{
+		const std::wstring path = KnownFolder(FOLDERID_Documents) + L"\\My Games\\Starfield\\SFSE\\Logs\\marthLootFix.log";
+		const HANDLE       file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+		std::string        text(1 << 20, 0);
+		DWORD              done = 0;
 		if (file != INVALID_HANDLE_VALUE) {
 			ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &done, nullptr);
 			CloseHandle(file);
@@ -120,10 +246,51 @@ namespace
 
 	bool Logged(const char* text) { return ReadLog().find(text) != std::string::npos; }
 
-	template <class T>
-	void Put(std::uint8_t* object, std::size_t offset, T value)
+	void WriteText(const std::wstring& path, const char* text)
 	{
-		std::memcpy(object + offset, &value, sizeof(value));
+		std::ofstream out(path, std::ios::binary | std::ios::trunc);
+		out << text;
+	}
+
+	std::wstring IniPath()
+	{
+		wchar_t exe[MAX_PATH];
+		GetModuleFileNameW(nullptr, exe, MAX_PATH);
+		std::wstring path = exe;
+		path.resize(path.find_last_of(L"\\/") + 1);
+		return path + L"Data\\SFSE\\Plugins\\marthLootFix.ini";
+	}
+
+	std::size_t PatchedPlaces(const std::uint8_t* image, const std::vector<std::uint8_t>& pristine, std::size_t* bytes)
+	{
+		std::size_t changed = 0, runs = 0;
+		for (std::size_t i = 0; i < pristine.size(); ++i) {
+			if (image[i] != pristine[i]) {
+				++changed;
+				runs += i < 8 || std::memcmp(image + i - 8, pristine.data() + i - 8, 8) == 0;
+			}
+		}
+		if (bytes) {
+			*bytes = changed;
+		}
+		return runs;
+	}
+
+	// None of the pages that hold a seat, or the mask slot, written since the last ResetWriteWatch.
+	constexpr std::uint32_t kSeatPages[] = { 0x173245E, 0x1EAE022, 0x18E5650, 0x19480B0, 0x18DA76D, 0x1EAF3D2, kMaskSlot };
+	bool Untouched()
+	{
+		bool none = true;
+		for (const std::uint32_t rva : kSeatPages) {
+			none &= !PageWritten(rva);
+		}
+		return none;
+	}
+
+	void DataLoaded()
+	{
+		SFSEMessagingInterface::Message message{ "SFSE", SFSEMessagingInterface::kMessage_PostDataLoad, 0, nullptr };
+		g_listener(&message);
 	}
 }
 
@@ -131,9 +298,15 @@ int wmain(int argc, wchar_t** argv)
 {
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	if (argc != 3) {
-		std::puts("usage: LoadTest <StarfieldWornLoot.dll> <Starfield.exe>");
+		std::puts("usage: LoadTest <marthLootFix.dll> <Starfield.exe>");
 		return 2;
 	}
+	const std::wstring ini = IniPath();
+	const std::wstring pluginsTxt = KnownFolder(FOLDERID_LocalAppData) + L"\\Starfield\\Plugins.txt";
+	CreateDirectoryW((KnownFolder(FOLDERID_LocalAppData) + L"\\Starfield").c_str(), nullptr);
+	DeleteFileW(ini.c_str());
+	DeleteFileW(pluginsTxt.c_str());
+
 	const HMODULE dll = LoadLibraryW(argv[1]);
 	if (!dll) {
 		std::printf("FAIL LoadLibrary: %lu\n", GetLastError());
@@ -142,13 +315,18 @@ int wmain(int argc, wchar_t** argv)
 	const auto  load = reinterpret_cast<bool (*)(const SFSEInterface*)>(GetProcAddress(dll, "SFSEPlugin_Load"));
 	const auto* version = reinterpret_cast<const SFSEPluginVersionData*>(GetProcAddress(dll, "SFSEPlugin_Version"));
 	Check(load && version && version->dataVersion == 1 && version->compatibleVersions[0] == 0x01100F40 && version->compatibleVersions[1] == 0 &&
-			  version->addressIndependence == 0 && version->structureIndependence == 0,
-		"version data: 1.16.244 only");
+			  version->addressIndependence == 0 && version->structureIndependence == 0 && std::strcmp(version->name, "marth Loot Fix") == 0 &&
+			  version->pluginVersion == 0x01000000,
+		"version data: \"marth Loot Fix\" 1.0.0, game 1.16.244 only");
 
 	SFSEInterface sfse{ 0x00020150, 0x01100F20, 1, Query, Handle, nullptr };
-	Check(!load(&sfse) && g_pools == 0 && Logged("PROBE IS OFF: wrong game version"), "game 1.16.242 is refused, with the reason in the log");
+	Check(!load(&sfse) && g_pools == 0 && Logged("marth Loot Fix is OFF: wrong game version"), "game 1.16.242 is refused, with the reason in the log");
 	sfse.runtimeVersion = 0x01100F40;
-	Check(!load(&sfse) && g_pools == 0 && Logged("outside the game image") && Logged("PROBE IS OFF"), "a program that is not Starfield is refused");
+	Check(!load(&sfse) && g_pools == 0 && Logged("outside the game image") && Logged("is OFF: a check failed"), "a program that is not Starfield is refused");
+
+	WriteText(ini, "[General]\nbEnabled=0\n");
+	Check(load(&sfse) && g_pools == 0 && !g_listener && Logged("bEnabled=0 in marthLootFix.ini: nothing is installed"), "bEnabled=0: loads, installs nothing");
+	DeleteFileW(ini.c_str());
 
 	auto pristine = MapGame(argv[2]);
 	Check(!pristine.empty() && g_pool, "game file copied to its preferred address");
@@ -157,6 +335,7 @@ int wmain(int argc, wchar_t** argv)
 	}
 	PretendToBeGame();
 	auto* image = reinterpret_cast<std::uint8_t*>(kBase);
+	MakeFakeData(image, pristine);
 
 	// Another plugin has taken the mask vtable slot before we load, as Starfield Engine Fixes does.
 	using Mask = std::uint32_t (*)(void*);
@@ -169,24 +348,76 @@ int wmain(int argc, wchar_t** argv)
 	Check(PageWritten(kMaskSlot), "write watch notices that write");
 	ResetWriteWatch(image, pristine.size());
 
+	// --- refused at load: nothing written, no listener ---
+	g_listener = nullptr;
 	image[0x18DA76D + 1] ^= 1;
-	Check(!load(&sfse) && g_pools == 0 && Logged("seats: 32 checked, 1 refused") && Logged("PROBE IS OFF"), "one changed byte in one seat refuses everything");
+	ResetWriteWatch(image, pristine.size());
+	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  S7") && Logged("checks: 37 seats and 3 ranges, 1 refused") && Logged("is OFF"),
+		"one changed byte in one seat refuses everything at load");
 	image[0x18DA76D + 1] ^= 1;
-	Check(std::memcmp(image, pristine.data(), pristine.size()) == 0, "after three refusals not one byte of the image has changed");
+	image[0x18E5690] ^= 1;
+	ResetWriteWatch(image, pristine.size());
+	Check(!load(&sfse) && Untouched() && g_pools == 0 && !g_listener && Logged("REFUSED  range mask function dead early-out") && Logged("is OFF"),
+		"one changed byte in the dead early-out refuses everything at load");
+	image[0x18E5690] ^= 1;
+	image[0x1732210] ^= 1;
+	Check(!load(&sfse) && !g_listener && Logged("REFUSED  range IsItemShownInUI worn-armour clause"), "one changed byte in IsItemShownInUI's clause refuses everything");
+	image[0x1732210] ^= 1;
+	image[0xB6B750 + 3] ^= 1;
+	Check(!load(&sfse) && !g_listener && Logged("REFUSED  WornCount"), "a changed called function refuses everything");
+	image[0xB6B750 + 3] ^= 1;
+	Check(std::memcmp(image, pristine.data(), pristine.size()) == 0, "after the refusals not one byte of the image has changed");
 
-	Check(load(&sfse) && Logged("seats: 32 checked, 0 refused") && Logged("PROBE READY"), "the correct game is accepted");
+	// --- accepted at load, refused at data load: still nothing written ---
+	const auto standDown = [&](const char* what, const char* expect, auto&& before, auto&& after) {
+		g_listener = nullptr;
+		const bool loaded = load(&sfse) && g_listener && Logged("all checks passed; the seats are installed once the game data has loaded");
+		Stub(image, true);
+		before();
+		ResetWriteWatch(image, pristine.size());
+		DataLoaded();
+		const bool untouched = Untouched();
+		after();
+		Stub(image, false);
+		Check(loaded && untouched && Logged(expect) && Logged("**** marth Loot Fix is OFF") && !Logged("READY") && std::memcmp(image, pristine.data(), pristine.size()) == 0, what);
+	};
+	standDown("a LootableCount byte changed by another plugin after our load: stand down", "REFUSED  range LootableCount worn-armour clause",
+		[&] { image[0x1732440] ^= 1; }, [&] { image[0x1732440] ^= 1; });
+	standDown("a seat changed after our load: stand down", "REFUSED  S9 Actor::RemoveItem", [&] { image[0x19480B0] = 0xE9; },
+		[&] { image[0x19480B0] = 0x48; });
+	WriteText(ini, "[General]\nsRivalDlls=SomethingElse.dll,FakeEngineFixes.dll\n");
+	standDown("a rival DLL in sRivalDlls: stand down", "FakeEngineFixes.dll is loaded, a mod that does the same job", [] {}, [] {});
+	DeleteFileW(ini.c_str());
+	WriteText(pluginsTxt, "# test\r\n*Starfield.esm\r\n*StrippingArmor.esm\r\n");
+	standDown("a rival plugin active in Plugins.txt: stand down", "StrippingArmor.esm is active in Plugins.txt", [] {}, [] {});
+	WriteText(pluginsTxt, "*Starfield.esm\r\nStrippingArmor.esm\r\n");
+	standDown("HumanRace already shows worn items: stand down", "HumanRace already carries ShowWornItemsKeyword", [] { g_raceShowsWorn = true; },
+		[] { g_raceShowsWorn = false; });
+
+	// --- installed ---
+	ResetWriteWatch(image, pristine.size());
+	g_sellPlugin = true;
+	g_sellLight = true;
+	g_listener = nullptr;
+	g_frame = nullptr;
+	Check(load(&sfse) && g_listener, "the correct game is accepted at load");
+	Stub(image, true);
+	DataLoaded();
+	Stub(image, false);
+	Check(Logged("marth Loot Fix READY: all 6 seats installed, 3 engine ranges vanilla, clothes on, take all takes worn gear"), "installed at data load: READY line");
+	Check(g_perkAsked == 0xFE003800 && Logged("sell price: marthLootFix-SellPrice.esm is loaded, perk FE003800 will be given to the player"),
+		"sell-price perk found in a light plugin: FE + small index 003 + 800");
+	Check(Logged("clothes: sClothes_CrimsonFleet: 0016D50B is not a playable ARMO") && !Logged("sClothes_Default: 0001D1D7"), "clothes pools checked, the default kept");
 	std::size_t changed = 0;
-	std::size_t runs = 0;
-	for (std::size_t i = 0; i < pristine.size(); ++i) {
-		if (image[i] != pristine[i]) {
-			++changed;
-			runs += i < 8 || std::memcmp(image + i - 8, pristine.data() + i - 8, 8) == 0;
-		}
-	}
+	const std::size_t runs = PatchedPlaces(image, pristine, &changed);
 	std::printf("     %zu bytes changed in %zu places\n", changed, runs);
-	Check(runs == 18 && changed <= 18 * 5, "exactly the 18 seats changed");
-	Check(PageWritten(0x1732350) && PageWritten(kMaskFunction), "write watch sees our patches");
+	Check(runs == kSeatsPatched && changed <= kSeatsPatched * 5, "exactly the 6 seats changed");
+	Check(PageWritten(0x1732350) && PageWritten(kMaskFunction) && PageWritten(0x19480B0), "write watch sees our patches");
 	Check(!PageWritten(kMaskSlot) && *slot == taken, "the mask slot 0x4CB9BE8 was never written, not even temporarily");
+	Check(g_frame != nullptr, "frame task registered");
+	for (int i = 0; i < 3; ++i) {
+		g_frame->Run();
+	}
 
 	// LootableCount on a weapon: sums the stack counts and touches nothing else.
 	{
@@ -205,11 +436,11 @@ int wmain(int argc, wchar_t** argv)
 		Check(count(item, &handle) == 7, "LootableCount works through its patch");
 	}
 
-	// The mask function on a dead actor with a cached mask, called through the other plugin's slot.
+	// The mask function on a dead non-human actor with a cached mask, called through the other plugin's slot.
 	{
-		alignas(16) std::uint8_t actor[0x600]{};
-		alignas(16) std::uint8_t process[0x20]{};
-		static std::uint8_t      second[0x600]{};
+		alignas(16) std::uint8_t   actor[0x600]{};
+		alignas(16) std::uint8_t   process[0x20]{};
+		static std::uint8_t        second[0x600]{};
 		std::vector<std::uint64_t> vtable(0x200);
 		vtable[0x868 / 8] = kBase + 0x18E4540;  // the game's own IsDead
 		Put(second, 0x570, 0x15u);
@@ -217,56 +448,13 @@ int wmain(int argc, wchar_t** argv)
 		Put(actor, 0, vtable.data());
 		Put(actor, 0x28, 0xFF001234u);
 		Put(actor, 0x2E, std::uint8_t{ 0x4B });
+		Put(actor, 0x68, static_cast<void*>(g_notHumanKeywords));
 		Put(actor, 0xF8, 2u << 17);
 		Put(actor, 0x228, static_cast<void*>(process));
-		Check((*slot)(actor) == 0x15, "a dead actor gets its cached mask back, through the other plugin and our patch");
-	}
-
-	Check(g_listener != nullptr, "listens to SFSE messages");
-	SFSEMessagingInterface::Message message{ "SFSE", SFSEMessagingInterface::kMessage_PostPostDataLoad, 0, nullptr };
-	g_listener(&message);
-	Check(g_frame != nullptr, "frame task registered after data load");
-	g_frame->Run();
-	message.type = SFSEMessagingInterface::kMessage_PostLoadGame;
-	g_listener(&message);
-	g_frame->Run();
-	Sleep(700);
-	Check(Logged("actor=FF001234") && Logged("cachedMask=0x15") && Logged("load finished"), "the calls above are in the log");
-	Check(Logged("mask slot 0x4CB9BE8 holds") && Logged("= FakeEngineFixes.dll+0x"), "the log names the owner of the mask slot");
-	Check(!Logged("OBSERVER FAULT"), "no observer fault");
-
-	// The corpse re-read after a load, first with a readable form, then with one that is gone.
-	{
-		alignas(16) static std::uint8_t body[0x600]{};
-		Put(body, 0x28, 0xFF005678u);
-		Put(body, 0x2E, std::uint8_t{ 0x4B });
-		Put(body, 0xF8, 2u << 17);
-
-		// The seat inside DeathDropWornArmor makes the plugin remember this body. Its original callee, and the
-		// form lookup, are replaced in this copy because the game has no data here.
-		image[0x18DA1C0] = 0xC3;
-		std::int32_t distance;
-		std::memcpy(&distance, image + 0x18DA6D4 + 1, sizeof(distance));
-		reinterpret_cast<void (*)(void*, void*)>(kBase + 0x18DA6D4 + 5 + distance)(nullptr, body);
-
-		void* const gone = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
-		const auto  loadWith = [&](void* form) {
-			image[0x5DE3B0] = 0x48;  // mov rax, form; ret
-			image[0x5DE3B1] = 0xB8;
-			Put(image, 0x5DE3B2, form);
-			image[0x5DE3BA] = 0xC3;
-			FlushInstructionCache(GetCurrentProcess(), image, pristine.size());
-			g_listener(&message);
-			g_frame->Run();
-			Sleep(700);
-		};
-		loadWith(body);
-		Check(Logged("corpse re-read after load: actor=FF005678 base=00000000 life=2") && !Logged("OBSERVER FAULT"), "a known body is read again after a load");
-		loadWith(gone);
-		Check(Logged("UNREADABLE"), "a body that is gone does not crash the re-read");
-		Check(Logged("!!!! OBSERVER FAULT corpse re-read after load: 1 bad reads"), "the fault is in the log at the next flush, not after a minute");
+		Check((*slot)(actor) == 0x15, "a dead robot gets its cached mask back, through the other plugin, our patch and the gateway");
 	}
 	Check(!PageWritten(kMaskSlot) && *slot == taken, "the mask slot was not written later either");
+	DeleteFileW(pluginsTxt.c_str());
 
 	std::printf("LoadTest: %d failure(s)\n", g_failures);
 	std::fflush(stdout);

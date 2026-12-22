@@ -24,7 +24,7 @@ namespace swl::log
 		}
 	}
 
-	bool Open()
+	bool Open(const wchar_t* name)
 	{
 		PWSTR documents = nullptr;
 		if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, &documents))) {
@@ -37,8 +37,10 @@ namespace swl::log
 			path += part;
 			CreateDirectoryW(path.c_str(), nullptr);
 		}
-		const std::wstring file = path + L"\\StarfieldWornLoot.log";
-		const std::wstring previous = path + L"\\StarfieldWornLoot.previous.log";
+		const std::wstring file = path + L"\\" + name + L".log";
+		const std::wstring previous = path + L"\\" + name + L".previous.log";
+		Close();
+		g_written = 0;
 		MoveFileExW(file.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING);
 		g_file = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		return g_file != INVALID_HANDLE_VALUE;

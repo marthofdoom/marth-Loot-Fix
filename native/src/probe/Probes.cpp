@@ -1,6 +1,6 @@
 #include "Probes.h"
 
-#include "Game.h"
+#include "ProbeGame.h"
 #include "RateLimit.h"
 
 #include <Windows.h>

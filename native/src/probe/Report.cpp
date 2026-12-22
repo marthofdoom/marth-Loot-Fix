@@ -1,6 +1,6 @@
 #include "Report.h"
 
-#include "Game.h"
+#include "ProbeGame.h"
 #include "Log.h"
 #include "Probes.h"
 
